@@ -417,6 +417,69 @@ impl Store {
         // Taking the lock proves nobody holds it; closing the file gives it back.
         fs::File::open(self.lock_path()).is_ok_and(|file| !try_lock(&file))
     }
+
+    fn agent_lock_path(&self) -> PathBuf {
+        self.dir.join("agent.lock")
+    }
+
+    /// Takes the agent lock for the life of the process, writing into it the
+    /// pid and `stamp` (the binary it runs, see `launchd::binary_stamp`);
+    /// `None` when another agent holds it. One agent at a time, whoever
+    /// started it: launchd, or the shell hook of every terminal that opens.
+    pub fn agent_lock(&self, stamp: &str) -> Result<Option<AgentLock>> {
+        create_dir(&self.dir)?;
+        let path = self.agent_lock_path();
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        // A shell checking whether an agent runs, or `status`, holds it for
+        // an instant: retry briefly. An agent holds it for good.
+        for _ in 0..10 {
+            if try_lock(&file) {
+                file.set_len(0)?;
+                write!(file, "{}\n{stamp}\n", std::process::id())?;
+                return Ok(Some(AgentLock { _file: file }));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Ok(None)
+    }
+
+    /// The agent that holds the lock, if one runs. Its pid is only trusted
+    /// while the lock is held: a pid left in the file by an agent that ended
+    /// may name another process by now.
+    pub fn running_agent(&self) -> Option<RunningAgent> {
+        let path = self.agent_lock_path();
+        let file = fs::File::open(&path).ok()?;
+        if try_lock(&file) {
+            return None;
+        }
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let mut lines = text.lines();
+        Some(RunningAgent {
+            // Empty for the instant between its lock and its write.
+            pid: lines.next().and_then(|l| l.trim().parse().ok()),
+            stamp: lines.next().unwrap_or_default().to_string(),
+        })
+    }
+}
+
+/// What the agent holding the lock wrote into it.
+#[derive(Debug, PartialEq)]
+pub struct RunningAgent {
+    pub pid: Option<i32>,
+    pub stamp: String,
+}
+
+/// Held by the agent for its whole life (see [`Store::agent_lock`]); the
+/// kernel releases it when the process ends, however it ends.
+pub struct AgentLock {
+    _file: fs::File,
 }
 
 /// Held while a restore runs, so auto-save does not record a half-built layout
@@ -500,6 +563,29 @@ mod tests {
         drop(lock);
         assert!(!store.restoring());
         assert!(store.lock().is_ok());
+    }
+
+    #[test]
+    fn one_agent_at_a_time() {
+        let store = scratch("agent-lock");
+        assert_eq!(store.running_agent(), None, "no lock file yet");
+        let lock = store.agent_lock("termrevive 9").unwrap().unwrap();
+        assert_eq!(
+            store.running_agent(),
+            Some(RunningAgent {
+                pid: Some(std::process::id() as i32),
+                stamp: "termrevive 9".into(),
+            })
+        );
+        assert!(
+            store.agent_lock("termrevive 9").unwrap().is_none(),
+            "a second agent exits"
+        );
+        assert_eq!(mode(&store.agent_lock_path()), 0o600);
+        drop(lock);
+        // The pid stays in the file, but nobody holds the lock any more.
+        assert_eq!(store.running_agent(), None);
+        assert!(store.agent_lock("termrevive 10").unwrap().is_some());
     }
 
     #[test]

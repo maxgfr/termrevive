@@ -2,7 +2,7 @@
 //! under the home directory.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The home directory: `$HOME`, else the user database's.
 pub fn home() -> Option<PathBuf> {
@@ -13,6 +13,19 @@ pub fn home() -> Option<PathBuf> {
 /// the XDG specification asks.
 pub fn env_or_home(var: &str, default: &str) -> Option<PathBuf> {
     pick(std::env::var_os(var), home(), default)
+}
+
+/// `path` for a message, with the home directory written `~`.
+pub fn tilde(path: &Path) -> String {
+    shorten(path, home().as_deref())
+}
+
+fn shorten(path: &Path, home: Option<&Path>) -> String {
+    match home.and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
 }
 
 fn pick(value: Option<OsString>, home: Option<PathBuf>, default: &str) -> Option<PathBuf> {
@@ -42,5 +55,17 @@ mod tests {
             Some(PathBuf::from("/h/.config"))
         );
         assert_eq!(pick(None, None, ".config"), None);
+    }
+
+    #[test]
+    fn the_home_directory_is_written_as_a_tilde() {
+        let home = Some(Path::new("/Users/me"));
+        assert_eq!(shorten(Path::new("/Users/me/.zshrc"), home), "~/.zshrc");
+        assert_eq!(shorten(Path::new("/Users/me"), home), "~");
+        assert_eq!(
+            shorten(Path::new("/Users/meow/.zshrc"), home),
+            "/Users/meow/.zshrc"
+        );
+        assert_eq!(shorten(Path::new("/etc/zshrc"), None), "/etc/zshrc");
     }
 }

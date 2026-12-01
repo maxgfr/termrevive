@@ -94,19 +94,47 @@ snapshot that does.
 
 ```sh
 termrevive install                 # restore at login, then save every 10 min and when the Mac struggles
+termrevive install --shell         # the same, started by your shell instead: no macOS notification
 termrevive install --auto-save     # save only (--interval to change the period)
 termrevive install --auto-restore  # restore only
 termrevive install --no-pressure   # save on the interval only
-termrevive uninstall
+termrevive status                  # how it is installed, whether it runs, the last save
+termrevive uninstall               # removes either mode and stops the agent
 ```
 
-`install` sets up one LaunchAgent, `com.termrevive.agent`: a single process
-started at login, which restores and then saves in a loop. termrevive never
-shows a notification; everything goes to its log. macOS itself shows its
-"background item" notice once, when the agent is installed or its binary
-changes — not on every save (agents of termrevive ≤ 1.2 were relaunched every
-2 minutes and could trigger it each time; `install` replaces them). Running
-`install` again with nothing changed does nothing.
+Both modes run the same single process, `termrevive agent`, which restores
+and then saves in a loop; they differ in what starts it. termrevive never
+shows a notification; everything goes to its log.
+
+| | LaunchAgent (`install`) | Shell hook (`install --shell`) |
+| --- | --- | --- |
+| Starts | at login, before any terminal | with the first terminal (interactive shell) you open |
+| Restores | at login | when that first terminal opens after a reboot |
+| macOS notice | "background item added", once per install or binary change | none |
+| Set up in | `~/Library/LaunchAgents/com.termrevive.agent.plist` | a marked block in your shell's startup file |
+
+- **LaunchAgent**: `com.termrevive.agent`, started once at login. macOS shows
+  its "background item" notice when the agent is installed or its binary
+  changes — not on every save (agents of termrevive ≤ 1.2 were relaunched
+  every 2 minutes and could trigger it each time; `install` replaces them).
+- **Shell hook**: a block between `# >>> termrevive >>>` and
+  `# <<< termrevive <<<` in `${ZDOTDIR:-$HOME}/.zshrc`, `~/.bashrc` (and
+  `~/.bash_profile`, which macOS terminals read, unless it sources `.bashrc`)
+  or `~/.config/fish/conf.d/termrevive.fish`, picked from `$SHELL`; a
+  symlinked startup file is edited where it points. Each new interactive
+  shell runs `termrevive agent --detach`, which returns at once: it starts
+  the agent in the background (in a session of its own, so closing the
+  window does not stop it) unless one already runs. It costs one short
+  process per shell, prints nothing, and does nothing over ssh
+  (`$SSH_CONNECTION`), when `TERMREVIVE_NO_AGENT` is set, or when the binary
+  is gone. Any interactive shell counts, an editor's terminal included. After
+  a reboot, the restore runs when you open your first terminal, and closes
+  that terminal's blank window like the default window of a terminal it
+  launches. `install --shell` (re)starts the agent at once.
+- One agent at a time, whichever way it started: it holds a lock
+  (`~/.local/state/termrevive/agent.lock`) and another one exits silently.
+  Installing one mode removes the other; running `install` again with nothing
+  changed does nothing.
 
 - Auto-save runs every 10 minutes (`--interval`, 30 s at least), and also as
   soon as the Mac starts struggling — memory pressure rising to warn or
@@ -123,11 +151,11 @@ changes — not on every save (agents of termrevive ≤ 1.2 were relaunched ever
   `termrevive restore` of the whole snapshot), so a fresh empty terminal
   can't overwrite the snapshot you want back. A terminal that runs but cannot
   be read keeps its windows from the previous snapshot.
-- Auto-restore runs at login, only from a snapshot of a previous boot, once per
-  boot (not tried again if it fails or the agent is killed during it:
-  `termrevive restore` retries it). It
-  starts each terminal if needed and closes its blank startup window.
-  Installing it also applies `doctor --fix`.
+- Auto-restore runs at login (shell hook: with the first terminal), only from
+  a snapshot of a previous boot, once per boot (not tried again if it fails or
+  the agent is killed during it: `termrevive restore` retries it). It starts
+  each terminal if needed and closes its blank startup window. Installing it
+  also applies `doctor --fix`.
 - Log: `~/.local/state/termrevive/logs/agent.log`. A skip or a warning is
   logged when it appears, not again while it repeats; past 1 MB the log moves
   to `agent.log.1`. A terminal that stops answering is given up after a minute
@@ -137,9 +165,10 @@ changes — not on every save (agents of termrevive ≤ 1.2 were relaunched ever
   variables that move termrevive's or an agent's files (`XDG_STATE_HOME`,
   `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
   `VIBE_HOME`, `KITTY_CONFIG_DIRECTORY`) into the agent. Run it again after
-  changing one of them.
-- After a `brew upgrade`, run `termrevive install` again: the agent keeps
-  running the previous binary until then, and macOS may refuse its next launch
+  changing one of them. The shell hook's agent inherits the shell's.
+- After a `brew upgrade`, run the same `termrevive install` (or
+  `install --shell`) again: the agent keeps running the previous binary until
+  then, and macOS may refuse the LaunchAgent's next launch
   (`OS_REASON_CODESIGNING`) until it is re-registered.
 
 ## Agent skill
@@ -149,9 +178,13 @@ npx skills add maxgfr/termrevive            # pick the agents interactively
 npx skills add maxgfr/termrevive -a claude-code
 ```
 
-The skill teaches Claude Code, Codex and other agents to save before a restart,
-check `show` before restoring, and ask before `--force`, `install` or
-`doctor --fix`. `termrevive skill` prints the copy that ships with the installed
+The `termrevive` skill teaches Claude Code, Codex and other agents to save
+before a restart, check `show` before restoring, and ask before `--force`,
+`install` or `doctor --fix`. The `termrevive-background` skill covers the
+automatic mode: reading `termrevive status` and the log, choosing between the
+LaunchAgent and the shell hook, switching, re-installing after an upgrade and
+uninstalling, asking before each change. `termrevive skill` and
+`termrevive skill background` print the copies that ship with the installed
 CLI.
 
 ## Rules

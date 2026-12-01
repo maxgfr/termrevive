@@ -86,7 +86,7 @@ fn env_dict(env: &[(String, String)]) -> String {
 /// changes behind the same path (`brew upgrade`, `cargo install`), so that
 /// `install` registers the agent again: until then it runs the previous
 /// binary, and macOS may refuse to launch the new one.
-fn binary_stamp(exe: &Path) -> String {
+pub fn binary_stamp(exe: &Path) -> String {
     let version = env!("CARGO_PKG_VERSION");
     let file = fs::metadata(exe).ok().and_then(|m| {
         let at = m
@@ -211,7 +211,7 @@ fn install_one(label: &str, body: &str) -> Result<(PathBuf, bool)> {
 /// The binary path the agents run. A Homebrew keg path
 /// (`<prefix>/Cellar/termrevive/<version>/bin/termrevive`) is swapped for its
 /// `<prefix>/bin` link, which survives `brew upgrade`.
-fn stable_exe(exe: &Path) -> PathBuf {
+pub fn stable_exe(exe: &Path) -> PathBuf {
     let s = exe.to_string_lossy();
     if let Some((prefix, rest)) = s.split_once("/Cellar/")
         && let Some(name) = rest.rsplit('/').next()
@@ -225,7 +225,7 @@ fn stable_exe(exe: &Path) -> PathBuf {
 }
 
 /// Arguments of `termrevive agent` for `config`.
-fn agent_args(config: &AgentConfig) -> Vec<String> {
+pub fn agent_args(config: &AgentConfig) -> Vec<String> {
     let mut args = vec!["agent".to_string()];
     if config.restore {
         args.push("--restore".into());
@@ -240,7 +240,7 @@ fn agent_args(config: &AgentConfig) -> Vec<String> {
     args
 }
 
-fn parse_agent_args(args: &[String]) -> Option<AgentConfig> {
+pub fn parse_agent_args(args: &[String]) -> Option<AgentConfig> {
     let at = args.iter().position(|a| a == "agent")?;
     let rest = &args[at + 1..];
     Some(AgentConfig {
@@ -270,24 +270,34 @@ pub fn agent_config() -> Option<AgentConfig> {
     parse_agent_args(&args)
 }
 
-/// Whether something restores at login: the agent, or a legacy restore agent.
-pub fn restores_at_login() -> bool {
-    agent_config().is_some_and(|c| c.restore) || installed(LEGACY_LABELS[1])
-}
-
 /// Legacy agents still installed.
 pub fn legacy_installed() -> Vec<&'static str> {
     LEGACY_LABELS.into_iter().filter(|l| installed(l)).collect()
 }
 
+/// Unloads and deletes the job `label`, if its plist is there. Without one,
+/// launchd is left alone: a job is ours only through the plist under the
+/// home directory in use, and a `HOME` pointed elsewhere (a test, a sandbox)
+/// must not stop the user's real agent.
 fn remove(label: &str) -> Result<Option<PathBuf>> {
     let path = plist_path(label)?;
-    bootout(label);
-    if path.exists() {
-        fs::remove_file(&path)?;
-        return Ok(Some(path));
+    if !path.exists() {
+        return Ok(None);
     }
-    Ok(None)
+    bootout(label);
+    fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    Ok(Some(path))
+}
+
+/// Starts the agent's job when it is loaded but not running: an agent that
+/// found the lock taken (by one the shell hook started) exited, and launchd
+/// does not start it again by itself. Not a new registration: macOS shows
+/// nothing.
+pub fn kickstart() {
+    let _ = exec::status(
+        Command::new("/bin/launchctl").args(["kickstart", &format!("{}/{AGENT_LABEL}", domain())]),
+        exec::QUICK,
+    );
 }
 
 /// What [`install`] did.
@@ -332,7 +342,7 @@ pub fn install(config: &AgentConfig) -> Result<Installed> {
     })
 }
 
-/// Removes the agent and any legacy agent.
+/// Removes the agent and any legacy agent: those whose plist is there.
 pub fn uninstall() -> Result<Vec<PathBuf>> {
     let mut removed = Vec::new();
     for label in std::iter::once(AGENT_LABEL).chain(LEGACY_LABELS) {

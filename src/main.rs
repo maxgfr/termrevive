@@ -1,4 +1,5 @@
 mod backend;
+mod background;
 mod capture;
 mod exec;
 mod harness;
@@ -9,6 +10,7 @@ mod paths;
 mod pressure;
 mod procs;
 mod rules;
+mod shell;
 mod store;
 
 use anyhow::{Context, Result, bail};
@@ -40,7 +42,7 @@ struct Cli {
 enum Cmd {
     /// Snapshot the windows, tabs and panes of the running terminals.
     Save {
-        /// Unattended mode (LaunchAgent): skip quietly when there is nothing
+        /// Unattended mode (the agent): skip quietly when there is nothing
         /// sensible to save, or when nothing changed.
         #[arg(long)]
         auto: bool,
@@ -58,7 +60,7 @@ enum Cmd {
         /// Restore even if a terminal already has several panes open.
         #[arg(long)]
         force: bool,
-        /// Unattended mode (LaunchAgent at login): only once per boot, and
+        /// Unattended mode (the agent, at login): only once per boot, and
         /// only from a snapshot taken during a previous boot.
         #[arg(long)]
         auto: bool,
@@ -70,11 +72,14 @@ enum Cmd {
     },
     /// List saved snapshots, newest first.
     List,
-    /// Install the LaunchAgent: one process started at login that restores,
-    /// then saves every `--interval` seconds and whenever the Mac starts
-    /// struggling (all of it when no flag is given). With auto-restore, also
-    /// sets the terminal settings a restore needs (see `doctor --fix`).
-    /// Running it again unchanged does nothing.
+    /// Install the agent: one process that restores, then saves every
+    /// `--interval` seconds and whenever the Mac starts struggling (all of it
+    /// when no flag is given). By default a LaunchAgent, started at login;
+    /// with `--shell`, a hook in the shell's startup file that starts it when
+    /// the first terminal opens, with no macOS notification. Installing one
+    /// way removes the other. With auto-restore, also sets the terminal
+    /// settings a restore needs (see `doctor --fix`). Running it again
+    /// unchanged does nothing.
     Install {
         #[arg(long)]
         auto_save: bool,
@@ -87,13 +92,24 @@ enum Cmd {
         /// the load reaches twice the core count.
         #[arg(long)]
         no_pressure: bool,
+        /// Start the agent from the shell (zsh, bash or fish: `$SHELL`)
+        /// instead of a LaunchAgent: no "background item" notice from macOS.
+        #[arg(long)]
+        shell: bool,
     },
-    /// Remove the LaunchAgent.
+    /// Remove the agent, LaunchAgent and shell hook alike, and stop it.
     Uninstall,
-    /// What the LaunchAgent runs: restore once (with --restore), then save
-    /// every --save-every seconds until stopped, and also when the Mac starts
-    /// struggling with --on-pressure.
+    /// Show how the agent is installed, whether it runs, and the last save.
+    Status,
+    /// What the LaunchAgent and the shell hook run: restore once (with
+    /// --restore), then save every --save-every seconds until stopped, and
+    /// also when the Mac starts struggling with --on-pressure. One at a time:
+    /// another one exits at once.
     Agent {
+        /// Start it in the background and return, unless one runs already
+        /// (what the shell hook runs).
+        #[arg(long)]
+        detach: bool,
         #[arg(long)]
         restore: bool,
         #[arg(long)]
@@ -113,11 +129,16 @@ enum Cmd {
         #[arg(long)]
         fix: bool,
     },
-    /// Print the agent skill (also installable with `npx skills add maxgfr/termrevive`).
-    Skill,
+    /// Print an agent skill (also installable with `npx skills add maxgfr/termrevive`):
+    /// using termrevive, or with `background`, managing its agent.
+    Skill {
+        #[arg(value_parser = ["termrevive", "background"])]
+        name: Option<String>,
+    },
 }
 
 const SKILL: &str = include_str!("../skills/termrevive/SKILL.md");
+const BACKGROUND_SKILL: &str = include_str!("../skills/termrevive-background/SKILL.md");
 
 macro_rules! log {
     ($($arg:tt)*) => {
@@ -169,6 +190,7 @@ fn run(cli: Cli) -> Result<()> {
             auto_restore,
             interval,
             no_pressure,
+            shell,
         } => {
             let both = !auto_save && !auto_restore;
             let save_every = (auto_save || both).then_some(interval.max(30));
@@ -177,42 +199,64 @@ fn run(cli: Cli) -> Result<()> {
                 save_every,
                 on_pressure: save_every.is_some() && !no_pressure,
             };
+            if shell {
+                // Before touching anything: an unsupported shell is refused.
+                shell::Shell::from_env()?;
+            }
             if config.restore {
                 fix_settings(&backends)?;
             }
-            let installed = launchd::install(&config)?;
-            for p in installed.removed {
-                println!("removed the previous agent {}", p.display());
-            }
-            let done = if installed.unchanged {
-                "already installed"
+            if shell {
+                install_shell(&config, &store)
             } else {
-                "installed"
-            };
-            println!(
-                "{done} {} ({})",
-                installed.path.display(),
-                describe(&config)
-            );
-            println!("log: {}", store.log_path().display());
-            Ok(())
+                install_launch_agent(&config, &store)
+            }
         }
         Cmd::Uninstall => {
-            for p in launchd::uninstall()? {
+            let removed = background::uninstall(&store)?;
+            for p in &removed.plists {
                 println!("removed {}", p.display());
+            }
+            if !removed.hooks.is_empty() {
+                println!(
+                    "removed the shell hook from {}",
+                    background::list(&removed.hooks)
+                );
+            }
+            if let Some(pid) = removed.stopped {
+                println!("stopped the agent (pid {pid})");
+            }
+            if removed.plists.is_empty() && removed.hooks.is_empty() && removed.stopped.is_none() {
+                println!("nothing installed");
             }
             Ok(())
         }
+        Cmd::Status => status(&store),
         Cmd::Agent {
+            detach,
             restore,
             save_every,
             on_pressure,
-        } => agent(
-            &cli.backend,
-            &backends,
-            (restore, save_every, on_pressure),
-            &store,
-        ),
+        } => {
+            if detach {
+                let mut args = Vec::new();
+                if cli.backend != "auto" {
+                    args.extend(["--backend".to_string(), cli.backend.clone()]);
+                }
+                args.extend(launchd::agent_args(&launchd::AgentConfig {
+                    restore,
+                    save_every,
+                    on_pressure,
+                }));
+                return background::detach(&store, &args);
+            }
+            agent(
+                &cli.backend,
+                &backends,
+                (restore, save_every, on_pressure),
+                &store,
+            )
+        }
         Cmd::Config { init } => config(init),
         Cmd::Doctor { fix } => {
             if fix {
@@ -220,11 +264,131 @@ fn run(cli: Cli) -> Result<()> {
             }
             doctor(&backends, &store)
         }
-        Cmd::Skill => {
-            print!("{SKILL}");
+        Cmd::Skill { name } => {
+            match name.as_deref() {
+                Some("background") => print!("{BACKGROUND_SKILL}"),
+                _ => print!("{SKILL}"),
+            }
             Ok(())
         }
     }
+}
+
+fn install_shell(config: &launchd::AgentConfig, store: &Store) -> Result<()> {
+    let done = background::install_shell(config, store)?;
+    for p in &done.removed {
+        println!("removed the LaunchAgent {}", p.display());
+    }
+    if let Some(pid) = done.stopped {
+        println!("stopped the running agent (pid {pid})");
+    }
+    let what = if done.unchanged {
+        "already installed"
+    } else {
+        "installed"
+    };
+    println!(
+        "{what} the shell hook in {} ({})",
+        background::list(&done.files),
+        describe(config)
+    );
+    if let Some(pid) = done.started {
+        println!("started the agent (pid {pid}); new terminals find it running");
+    }
+    println!("log: {}", store.log_path().display());
+    Ok(())
+}
+
+fn install_launch_agent(config: &launchd::AgentConfig, store: &Store) -> Result<()> {
+    let done = background::install_launch_agent(config, store)?;
+    if !done.hooks.is_empty() {
+        println!(
+            "removed the shell hook from {}",
+            background::list(&done.hooks)
+        );
+    }
+    if let Some(pid) = done.stopped {
+        println!("stopped the agent the shell hook started (pid {pid})");
+    }
+    for p in &done.installed.removed {
+        println!("removed the previous agent {}", p.display());
+    }
+    let what = if done.installed.unchanged {
+        "already installed"
+    } else {
+        "installed"
+    };
+    println!(
+        "{what} {} ({})",
+        done.installed.path.display(),
+        describe(config)
+    );
+    println!("log: {}", store.log_path().display());
+    Ok(())
+}
+
+/// The mode line `status` and `doctor` print, and warnings about the setup.
+fn setup_lines(setups: &[background::Setup]) -> (Option<String>, Vec<String>) {
+    let line = setups
+        .first()
+        .map(|s| format!("{}: {}", s.mode.describe(), describe(&s.config)));
+    let mut warnings = Vec::new();
+    if let Some(other) = setups.get(1) {
+        warnings.push(format!(
+            "also installed: {} ({}); run `termrevive install` (or `install --shell`) again to \
+             keep one",
+            other.mode.describe(),
+            describe(&other.config)
+        ));
+    }
+    if let Some(exe) = setups.iter().find_map(|s| s.exe.as_ref())
+        && !background::hook_binary_ok(exe)
+    {
+        warnings.push(format!(
+            "the shell hook runs {}, which is gone, so it starts nothing; run `termrevive \
+             install --shell` again",
+            exe.display()
+        ));
+    }
+    (line, warnings)
+}
+
+fn status(store: &Store) -> Result<()> {
+    let setups = background::installed();
+    let (line, warnings) = setup_lines(&setups);
+    match line {
+        Some(l) => println!("installed: {l}"),
+        None => println!(
+            "installed: nothing (`termrevive install` for a LaunchAgent, `termrevive install \
+             --shell` for the shell hook)"
+        ),
+    }
+    for w in warnings {
+        println!("warning: {w}");
+    }
+    match store.running_agent() {
+        Some(a) => println!(
+            "agent: running (pid {})",
+            a.pid.map_or("?".into(), |p| p.to_string())
+        ),
+        None => match setups.first().map(|s| &s.mode) {
+            Some(background::Mode::Shell(_)) => {
+                println!("agent: not running (the next terminal that opens starts it)")
+            }
+            _ => println!("agent: not running"),
+        },
+    }
+    match store.latest() {
+        Ok(Some(s)) => println!(
+            "last save: {} ({})",
+            s.taken_at.format("%F %T"),
+            summary(&s)
+        ),
+        Ok(None) => println!("last save: none yet"),
+        Err(e) => println!("last save: {e:#}"),
+    }
+    println!("log: {}", store.log_path().display());
+    Ok(())
 }
 
 fn describe(c: &launchd::AgentConfig) -> String {
@@ -336,6 +500,17 @@ fn agent(
     (restore_first, save_every, on_pressure): (bool, Option<u64>, bool),
     store: &Store,
 ) -> Result<()> {
+    // Another agent runs: the shell hook tries at every new terminal, and
+    // launchd's and the hook's could meet. Quietly, not even in the log.
+    let Some(_lock) = store.agent_lock(&background::own_stamp())? else {
+        return Ok(());
+    };
+    // Started from a terminal, it has a session of its own already (see
+    // `background::spawn`); a hangup must not end it either way.
+    // SAFETY: ignoring a signal has no preconditions.
+    unsafe {
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+    }
     store.rotate_log();
     log!("agent started (version {})", env!("CARGO_PKG_VERSION"));
     if restore_first {
@@ -540,7 +715,7 @@ fn save(
             latest.as_ref(),
             &snap,
             (restored.as_ref(), tried.as_ref()),
-            launchd::restores_at_login,
+            background::restores_at_login,
         ) {
             AutoSave::Unchanged if !repair => return Ok(()),
             AutoSave::Write | AutoSave::Unchanged => {}
@@ -802,6 +977,31 @@ struct Replay<'a> {
     delay_ms: u64,
 }
 
+/// How long a terminal that runs as an unattended restore starts counts as
+/// just opened: the shell hook starts the agent from the first window of a
+/// terminal the user opens after a reboot, a second or so after its launch.
+const JUST_OPENED: Duration = Duration::from_secs(60);
+
+/// How long the youngest of `pids` has been running.
+fn running_for(pids: &[i32]) -> Option<Duration> {
+    let start = pids.iter().filter_map(|&p| procs::start_time(p)).max()?;
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    Some(Duration::from_secs(now.saturating_sub(start).max(0) as u64))
+}
+
+/// Whether a restore closes the terminal's single-pane windows once its own
+/// are open: those of a terminal it launched itself (its default window),
+/// and, unattended, those of a terminal that opened moments ago
+/// (`running_for`) — the shell hook's case, where the user's first terminal
+/// after a reboot started the agent from its blank window. That window's
+/// shell goes with it; the agent, in a session of its own, does not.
+fn closes_startup_windows(was_running: bool, auto: bool, running_for: Option<Duration>) -> bool {
+    !was_running || (auto && running_for.is_some_and(|d| d < JUST_OPENED))
+}
+
 /// Rebuilds the windows of `groups` (each terminal with its plans), once
 /// every terminal was checked, under the restore lock; records the boot as
 /// restored when that is what happened.
@@ -845,11 +1045,18 @@ fn replay(
     for ((b, plans), was_running) in groups.iter().zip(was_running) {
         let result = (|| -> Result<()> {
             b.ensure_running()?;
-            let blank = if was_running {
+            let started = if was_running {
+                running_for(&b.host_pids(r.procs))
+            } else {
+                Some(Duration::ZERO)
+            };
+            let blank = if !closes_startup_windows(was_running, r.auto, started) {
                 Vec::new()
             } else {
-                // Give the freshly launched app a moment to open its default window.
-                std::thread::sleep(Duration::from_secs(1));
+                if !was_running {
+                    // Give the freshly launched app a moment to open its default window.
+                    std::thread::sleep(Duration::from_secs(1));
+                }
                 b.blank_windows().unwrap_or_default()
             };
             for (i, p) in plans.iter().enumerate() {
@@ -1007,9 +1214,31 @@ fn doctor(backends: &[Box<dyn Backend>], store: &Store) -> Result<()> {
             );
         }
     }
-    match launchd::agent_config() {
-        Some(c) => println!("[ok  ] agent {}: {}", launchd::AGENT_LABEL, describe(&c)),
+    let setups = background::installed();
+    let (line, warnings) = setup_lines(&setups);
+    match line {
+        Some(l) => println!("[ok  ] agent: {l}"),
         None => println!("[ok  ] agent: not installed"),
+    }
+    for w in warnings {
+        println!("[warn] agent: {w}");
+    }
+    if let Some(s) = setups.first() {
+        match (store.running_agent(), &s.mode) {
+            (Some(a), _) => println!(
+                "[ok  ] agent running (pid {})",
+                a.pid.map_or("?".into(), |p| p.to_string())
+            ),
+            (None, background::Mode::Shell(_)) => {
+                println!("[ok  ] agent not running: the next terminal that opens starts it")
+            }
+            // Restore only: it is done once it restored.
+            (None, _) if s.config.save_every.is_none() => println!("[ok  ] agent not running"),
+            (None, _) => println!(
+                "[warn] agent not running: see {}",
+                store.log_path().display()
+            ),
+        }
     }
     let legacy = launchd::legacy_installed();
     if !legacy.is_empty() {
@@ -1247,6 +1476,8 @@ mod tests {
         running: bool,
         open: usize,
         fails: bool,
+        /// The emulator process, when it runs.
+        host: i32,
         calls: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     }
 
@@ -1264,7 +1495,11 @@ mod tests {
             true
         }
         fn host_pids(&self, _: &[procs::Proc]) -> Vec<i32> {
-            if self.running { vec![1] } else { Vec::new() }
+            if self.running {
+                vec![self.host]
+            } else {
+                Vec::new()
+            }
         }
         fn read_layout(&self, _: &[procs::Proc]) -> Result<backend::RawLayout> {
             let terminal = backend::RawTerminal {
@@ -1331,6 +1566,7 @@ mod tests {
             running,
             open,
             fails,
+            host: 1,
             calls: calls.clone(),
         })
     }
@@ -1612,6 +1848,93 @@ mod tests {
         );
         // The lock is given back.
         assert!(!store.restoring());
+    }
+
+    #[test]
+    fn only_a_terminal_launched_or_just_opened_loses_its_single_pane_windows() {
+        let secs = |s| Some(Duration::from_secs(s));
+        assert!(
+            closes_startup_windows(false, false, secs(0)),
+            "launched by it"
+        );
+        assert!(
+            closes_startup_windows(true, true, secs(2)),
+            "the hook's terminal"
+        );
+        assert!(
+            !closes_startup_windows(true, true, secs(600)),
+            "open for long"
+        );
+        assert!(!closes_startup_windows(true, true, None), "age unknown");
+        assert!(!closes_startup_windows(true, false, secs(2)), "by hand");
+    }
+
+    /// The shell hook after a reboot: the user opens a terminal, whose first
+    /// window's shell starts the agent, which restores. That blank window is
+    /// closed like the default window of a terminal the restore launches;
+    /// the shells of the restored panes run the hook again, and find the
+    /// agent's lock taken and the boot restored.
+    #[test]
+    fn the_terminal_that_started_the_agent_loses_its_blank_window() {
+        let store = store::scratch("replay-hook");
+        let _agent = store.agent_lock("termrevive test").unwrap().unwrap();
+        let calls = Calls::default();
+        // An emulator that started a moment ago.
+        let mut emulator = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut w = win("a", "/");
+        w[0].backend = "warm".into();
+        let before = snap(&boot(1, "A"), w);
+        let warm = Box::new(Fake {
+            name: "warm",
+            running: true,
+            open: 1,
+            fails: false,
+            host: emulator.id() as i32,
+            calls: calls.clone(),
+        });
+        let groups: Vec<(Box<dyn Backend>, _)> = vec![(warm, one_window())];
+        let result = replay_with(&groups, &before, &store, (false, true));
+        let _ = emulator.kill();
+        let _ = emulator.wait();
+        result.unwrap();
+        assert_eq!(
+            *calls.borrow(),
+            [
+                "warm: start",
+                "warm: window of 1 tab(s)",
+                "warm: close blank"
+            ]
+        );
+
+        // A restored pane's shell starts an agent: it exits on the lock, and
+        // would find nothing left to restore anyway.
+        assert!(store.agent_lock("termrevive test").unwrap().is_none());
+        let new = boot(2, "B");
+        let (restored, tried) = (store.restored_boot(), store.login_restore_tried());
+        assert_eq!(
+            auto_restore_skip(&before, &new, (restored.as_ref(), tried.as_ref())),
+            Some("already restored for this boot")
+        );
+
+        // By hand, the same terminal keeps its windows.
+        let calls_by_hand = Calls::default();
+        let by_hand = Box::new(Fake {
+            name: "warm",
+            running: true,
+            open: 1,
+            fails: false,
+            host: std::process::id() as i32,
+            calls: calls_by_hand.clone(),
+        });
+        let groups: Vec<(Box<dyn Backend>, _)> = vec![(by_hand, one_window())];
+        replay_with(&groups, &before, &store, (false, false)).unwrap();
+        assert_eq!(
+            calls_by_hand.borrow().last().map(String::as_str),
+            Some("warm: close ")
+        );
     }
 
     #[test]
