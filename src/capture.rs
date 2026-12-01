@@ -134,6 +134,39 @@ fn agent_on(
     })
 }
 
+/// The sessions `a` may work on, likeliest first. The one its command line
+/// names (`codex resume <id>`, `--session <id>`…) comes first when the harness
+/// lists or knows it — not after another session of the same directory — and
+/// last otherwise.
+fn candidates(h: &dyn Harness, a: &AgentProc, procs: &[Proc]) -> Vec<AgentSession> {
+    let mut found = h.sessions(a, procs);
+    let Some(id) = h.session_in_argv(&a.argv) else {
+        return found;
+    };
+    let cwd = a.cwd.clone().unwrap_or_default();
+    match found.iter().position(|s| s.session_id == id) {
+        Some(i) => {
+            let given = found.remove(i);
+            found.insert(0, given);
+        }
+        None => match h.known_session(&id) {
+            Some(mut given) => {
+                if given.cwd.is_empty() {
+                    given.cwd = cwd;
+                }
+                found.insert(0, given);
+            }
+            None => found.push(AgentSession {
+                harness: h.name().to_string(),
+                session_id: id,
+                cwd,
+                name: None,
+            }),
+        },
+    }
+    found
+}
+
 /// What runs on each shell's tty: an agent CLI with its session when a
 /// harness recognizes one, else the foreground job.
 fn programs(
@@ -165,15 +198,8 @@ fn programs(
         out[i] = match agents[i].take() {
             Some((hi, a)) => {
                 let h = &harnesses[hi];
-                let agent = h
-                    .sessions(&a, procs)
+                let agent = candidates(h.as_ref(), &a, procs)
                     .into_iter()
-                    .chain(h.session_in_argv(&a.argv).map(|id| AgentSession {
-                        harness: h.name().to_string(),
-                        session_id: id,
-                        cwd: a.cwd.clone().unwrap_or_default(),
-                        name: None,
-                    }))
                     .find(|s| claimed.insert((s.harness.clone(), s.session_id.clone())));
                 let mut argv = a.argv;
                 if let Some(first) = argv.first_mut() {
@@ -209,6 +235,95 @@ mod tests {
 
     fn args(s: &[&str]) -> Vec<String> {
         s.iter().map(|a| a.to_string()).collect()
+    }
+
+    /// Guesses `active` for any process; knows `known` too.
+    struct Fake {
+        active: Vec<&'static str>,
+        known: Vec<&'static str>,
+    }
+
+    fn fake_session(id: &str, cwd: &str) -> AgentSession {
+        AgentSession {
+            harness: "fake".into(),
+            session_id: id.into(),
+            cwd: cwd.into(),
+            name: None,
+        }
+    }
+
+    impl Harness for Fake {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn display_name(&self) -> &'static str {
+            "Fake"
+        }
+        fn is_cli(&self, _: &AgentProc) -> bool {
+            true
+        }
+        fn sessions(&self, _: &AgentProc, _: &[Proc]) -> Vec<AgentSession> {
+            self.active
+                .iter()
+                .map(|id| fake_session(id, "/w"))
+                .collect()
+        }
+        fn resume_command(&self, _: &AgentSession) -> String {
+            String::new()
+        }
+        fn session_in_argv(&self, argv: &[String]) -> Option<String> {
+            harness::flag_value(argv, &["--session"])
+        }
+        fn known_session(&self, id: &str) -> Option<AgentSession> {
+            self.known.contains(&id).then(|| fake_session(id, ""))
+        }
+    }
+
+    #[test]
+    fn the_session_on_the_command_line_comes_before_the_guesses() {
+        let h = Fake {
+            active: vec!["other", "given"],
+            known: vec!["idle"],
+        };
+        let ids = |line: &str| -> Vec<(String, String)> {
+            let a = AgentProc {
+                pid: 1,
+                tty: "ttys001".into(),
+                argv: line.split(' ').map(String::from).collect(),
+                name: "fake".into(),
+                cwd: Some("/here".into()),
+                started: None,
+            };
+            candidates(&h, &a, &[])
+                .into_iter()
+                .map(|s| (s.session_id, s.cwd))
+                .collect()
+        };
+        let pair = |id: &str, cwd: &str| (id.to_string(), cwd.to_string());
+        assert_eq!(ids("fake"), vec![pair("other", "/w"), pair("given", "/w")]);
+        // Active: ahead of the other session of the directory.
+        assert_eq!(
+            ids("fake --session given"),
+            vec![pair("given", "/w"), pair("other", "/w")]
+        );
+        // Not active, but on record: still first.
+        assert_eq!(
+            ids("fake --session idle"),
+            vec![
+                pair("idle", "/here"),
+                pair("other", "/w"),
+                pair("given", "/w")
+            ]
+        );
+        // Unknown: a last resort.
+        assert_eq!(
+            ids("fake --session typo"),
+            vec![
+                pair("other", "/w"),
+                pair("given", "/w"),
+                pair("typo", "/here")
+            ]
+        );
     }
 
     #[test]

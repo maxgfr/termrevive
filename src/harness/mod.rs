@@ -49,6 +49,16 @@ impl AgentProc {
             .skip(1)
             .any(|a| words.contains(&a.as_str()))
     }
+
+    /// The directory the CLI works in: `given` on its command line (`--cd`,
+    /// a project argument…) resolved against its cwd, else its cwd.
+    pub fn workdir(&self, given: Option<&str>) -> Option<String> {
+        match (given, self.cwd.as_deref()) {
+            (Some(dir), Some(cwd)) => Some(resolve_dir(cwd, dir)),
+            (Some(dir), None) if dir.starts_with('/') => Some(resolve_dir("/", dir)),
+            (_, cwd) => cwd.map(String::from),
+        }
+    }
 }
 
 pub trait Harness {
@@ -73,6 +83,44 @@ pub trait Harness {
     fn session_in_argv(&self, _argv: &[String]) -> Option<String> {
         None
     }
+    /// Session `id` if this harness has it on record. The id the CLI was
+    /// started with comes before the guesses of `sessions` when they list it,
+    /// or when this knows it (resumed but not used yet, so not active);
+    /// otherwise it stays a last resort.
+    fn known_session(&self, _id: &str) -> Option<AgentSession> {
+        None
+    }
+}
+
+/// The arguments of `argv` past the program name that are neither options
+/// nor the values of `takes_value` options (`-C dir`; `--cd=dir` is a single
+/// argument). Everything after `--` is positional.
+pub fn positionals<'a>(argv: &'a [String], takes_value: &[&str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut args = argv.iter().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--" {
+            out.extend(args.map(String::as_str));
+            break;
+        }
+        if takes_value.contains(&a.as_str()) {
+            args.next();
+        } else if !a.starts_with('-') {
+            out.push(a.as_str());
+        }
+    }
+    out
+}
+
+/// `dir`, from the command line (`--cd <dir>`, a project argument…), resolved
+/// against the process' `cwd` the way agents record it: links resolved, as
+/// the kernel reports a cwd.
+pub fn resolve_dir(cwd: &str, dir: &str) -> String {
+    let path = std::path::Path::new(cwd).join(dir);
+    std::fs::canonicalize(&path)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// The value after the first of `flags` in `argv` (`--session X` or
@@ -129,8 +177,18 @@ mod tests {
     #[test]
     fn every_harness_reads_the_session_it_was_started_with() {
         let cases = [
-            ("claude", "claude --resume abc --verbose", Some("abc")),
-            ("claude", "claude -r abc", Some("abc")),
+            (
+                "claude",
+                "claude --resume 36d95b6d-afdd-4001-aade-249952af846a --verbose",
+                Some("36d95b6d-afdd-4001-aade-249952af846a"),
+            ),
+            (
+                "claude",
+                "claude -r 36D95B6D-AFDD-4001-AADE-249952AF846A",
+                Some("36D95B6D-AFDD-4001-AADE-249952AF846A"),
+            ),
+            // A search term, not an id: Claude opens its picker with it.
+            ("claude", "claude --resume auth-bug", None),
             ("codex", "codex resume -c x=1 019a", Some("019a")),
             ("codex", "codex hello", None),
             ("vibe", "/x/vibe-rs --resume d75b", Some("d75b")),
@@ -142,5 +200,24 @@ mod tests {
             let got = by_name(h).unwrap().session_in_argv(&argv(line));
             assert_eq!(got.as_deref(), want, "{h}: {line}");
         }
+    }
+
+    #[test]
+    fn positionals_skip_options_and_their_values() {
+        let a = argv("codex -c k=v --cd x -m o3 exec --json hi -- -z");
+        assert_eq!(
+            positionals(&a, &["-c", "--cd", "-m"]),
+            vec!["exec", "hi", "-z"]
+        );
+        assert!(positionals(&argv("kilo --cd=x -h"), &[]).is_empty());
+    }
+
+    #[test]
+    fn a_relative_dir_is_resolved_against_the_cwd() {
+        let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let cwd = tmp.to_string_lossy();
+        assert_eq!(resolve_dir(&cwd, "."), cwd);
+        assert_eq!(resolve_dir("/w", "/abs/missing"), "/abs/missing");
+        assert_eq!(resolve_dir("/w", "missing"), "/w/missing");
     }
 }

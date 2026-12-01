@@ -19,6 +19,10 @@ struct SessionFile {
     /// When the CLI registered, in ms since the epoch: right after it started.
     #[serde(default)]
     started_at: Option<i64>,
+    /// `interactive` (the default), `bg` (a background session), or `daemon`
+    /// / `daemon-worker`: the supervisor, which holds no conversation.
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 /// A CLI that is killed leaves its entry behind, and its pid is reused sooner
@@ -38,7 +42,21 @@ fn registered_in(dir: &Path, p: &AgentProc) -> Option<SessionFile> {
         (entry.started_at, p.started),
         (Some(at), Some(started)) if at / 1000 + STALE_SECS < started
     );
-    (!stale).then_some(entry)
+    let daemon = entry
+        .kind
+        .as_deref()
+        .is_some_and(|k| k.starts_with("daemon"));
+    (!stale && !daemon).then_some(entry)
+}
+
+/// Whether `s` has the shape of a session id (a UUID). `--resume` also takes
+/// a search term, which opens the picker: not an id.
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.char_indices().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        })
 }
 
 fn registered(p: &AgentProc) -> Option<SessionFile> {
@@ -117,8 +135,10 @@ impl Harness for Claude {
         )
     }
 
+    /// Only a fallback: the registry, keyed by pid, follows a `/resume` or a
+    /// `--fork-session` the command line does not show.
     fn session_in_argv(&self, argv: &[String]) -> Option<String> {
-        super::flag_value(argv, &["--resume", "-r", "--session-id"])
+        super::flag_value(argv, &["--resume", "-r", "--session-id"]).filter(|id| is_uuid(id))
     }
 }
 
@@ -196,6 +216,35 @@ mod tests {
             "/x/cli.js".into(),
             "mcp".into()
         ]));
+    }
+
+    #[test]
+    fn reads_the_current_registry_format_but_not_the_daemon() {
+        let dir =
+            std::env::temp_dir().join(format!("termrevive-claude-kind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // As Claude Code 2.1 writes it, with its key file beside it.
+        std::fs::write(
+            dir.join("6345.json"),
+            r#"{"pid":6345,"sessionId":"36d95b6d-afdd-4001-aade-249952af846a","cwd":"/w","startedAt":1796113762330,"procStart":"Tue Dec  1 08:29:22 2026","version":"2.1.332","kind":"interactive","entrypoint":"cli","name":"redesign-home","nameSource":"auto","status":"busy"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("6345.0399bb69.key"), "secret").unwrap();
+        std::fs::write(
+            dir.join("6346.json"),
+            r#"{"pid":6346,"sessionId":"d","cwd":"/w","kind":"daemon"}"#,
+        )
+        .unwrap();
+        let s = session(registered_in(&dir, &proc(6345, Some(1_796_113_762))).unwrap());
+        assert_eq!(
+            (s.session_id.as_str(), s.name.as_deref()),
+            (
+                "36d95b6d-afdd-4001-aade-249952af846a",
+                Some("redesign-home")
+            )
+        );
+        assert!(registered_in(&dir, &proc(6346, None)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
