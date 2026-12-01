@@ -6,6 +6,7 @@ mod launchd;
 mod matcher;
 mod model;
 mod paths;
+mod pressure;
 mod procs;
 mod rules;
 mod store;
@@ -17,7 +18,7 @@ use model::{Boot, Snapshot, Window};
 use rules::Config;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use store::Store;
 
 /// Save and restore terminal sessions: windows, tabs, splits, working
@@ -69,28 +70,36 @@ enum Cmd {
     },
     /// List saved snapshots, newest first.
     List,
-    /// Install the LaunchAgent: one process started at login that restores, then
-    /// saves every `--interval` seconds (both when no flag is given). With
-    /// auto-restore, also sets the terminal settings a restore needs (see
-    /// `doctor --fix`).
+    /// Install the LaunchAgent: one process started at login that restores,
+    /// then saves every `--interval` seconds and whenever the Mac starts
+    /// struggling (all of it when no flag is given). With auto-restore, also
+    /// sets the terminal settings a restore needs (see `doctor --fix`).
+    /// Running it again unchanged does nothing.
     Install {
         #[arg(long)]
         auto_save: bool,
         #[arg(long)]
         auto_restore: bool,
-        /// Seconds between two automatic saves.
-        #[arg(long, default_value_t = 120)]
+        /// Seconds between two automatic saves (at least 30).
+        #[arg(long, default_value_t = 600)]
         interval: u64,
+        /// Save on the interval only, not also when memory pressure rises or
+        /// the load reaches twice the core count.
+        #[arg(long)]
+        no_pressure: bool,
     },
     /// Remove the LaunchAgent.
     Uninstall,
     /// What the LaunchAgent runs: restore once (with --restore), then save
-    /// every --save-every seconds until stopped.
+    /// every --save-every seconds until stopped, and also when the Mac starts
+    /// struggling with --on-pressure.
     Agent {
         #[arg(long)]
         restore: bool,
         #[arg(long)]
         save_every: Option<u64>,
+        #[arg(long)]
+        on_pressure: bool,
     },
     /// Print the config file path; --init writes a commented default one.
     Config {
@@ -137,7 +146,7 @@ fn run(cli: Cli) -> Result<()> {
     let backends = backend::select(&cli.backend)?;
     let store = Store::open();
     match cli.cmd {
-        Cmd::Save { auto } => save(&backends, auto, &store, &mut Notes::new(auto)),
+        Cmd::Save { auto } => save(&backends, auto, &store, &mut Notes::new(auto), None),
         Cmd::Restore {
             snapshot,
             dry_run,
@@ -159,20 +168,32 @@ fn run(cli: Cli) -> Result<()> {
             auto_save,
             auto_restore,
             interval,
+            no_pressure,
         } => {
             let both = !auto_save && !auto_restore;
+            let save_every = (auto_save || both).then_some(interval.max(30));
             let config = launchd::AgentConfig {
                 restore: auto_restore || both,
-                save_every: (auto_save || both).then_some(interval.max(30)),
+                save_every,
+                on_pressure: save_every.is_some() && !no_pressure,
             };
             if config.restore {
                 fix_settings(&backends)?;
             }
-            let (path, legacy) = launchd::install(&config)?;
-            for p in legacy {
+            let installed = launchd::install(&config)?;
+            for p in installed.removed {
                 println!("removed the previous agent {}", p.display());
             }
-            println!("installed {} ({})", path.display(), describe(&config));
+            let done = if installed.unchanged {
+                "already installed"
+            } else {
+                "installed"
+            };
+            println!(
+                "{done} {} ({})",
+                installed.path.display(),
+                describe(&config)
+            );
             println!("log: {}", store.log_path().display());
             Ok(())
         }
@@ -185,7 +206,13 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Agent {
             restore,
             save_every,
-        } => agent(&cli.backend, &backends, restore, save_every, &store),
+            on_pressure,
+        } => agent(
+            &cli.backend,
+            &backends,
+            (restore, save_every, on_pressure),
+            &store,
+        ),
         Cmd::Config { init } => config(init),
         Cmd::Doctor { fix } => {
             if fix {
@@ -205,8 +232,10 @@ fn describe(c: &launchd::AgentConfig) -> String {
     if c.restore {
         parts.push("restore at login".to_string());
     }
-    if let Some(n) = c.save_every {
-        parts.push(format!("save every {n}s"));
+    match (c.save_every, c.on_pressure) {
+        (Some(n), true) => parts.push(format!("save every {n}s and when the Mac struggles")),
+        (Some(n), false) => parts.push(format!("save every {n}s")),
+        (None, _) => {}
     }
     if parts.is_empty() {
         "does nothing".into()
@@ -253,13 +282,58 @@ impl Notes {
     }
 }
 
+/// How often the agent looks at the clock and at the pressure.
+const POLL: Duration = Duration::from_secs(30);
+/// The least time between a save and one the pressure brings on: a Mac whose
+/// pressure flaps between levels must not save on every reading.
+const PRESSURE_GAP: Duration = Duration::from_secs(90);
+/// While memory pressure stays critical, saves come at least this often: a
+/// long episode may still end in a forced reboot.
+const CRITICAL_EVERY: Duration = Duration::from_secs(300);
+
+/// Why the agent saves now.
+#[derive(Debug, PartialEq)]
+enum Due {
+    /// The interval passed, or nothing was saved yet.
+    Periodic,
+    /// The Mac is struggling; the reason goes into the log.
+    Pressure(String),
+}
+
+/// Whether the agent saves at `now`, given its last save attempt, the
+/// interval, why the Mac started struggling since (if it did) and whether
+/// memory pressure is critical. Times are on the wall clock: a Mac that slept
+/// through a save saves on waking, which `thread::sleep`'s clock, stopped
+/// during sleep, would put off. A clock set back before the last save cannot
+/// tell how long it has been: due.
+fn due(
+    now: SystemTime,
+    last_save: Option<SystemTime>,
+    every: Duration,
+    struggling: Option<&str>,
+    critical: bool,
+) -> Option<Due> {
+    let Some(Ok(since)) = last_save.map(|l| now.duration_since(l)) else {
+        return Some(Due::Periodic);
+    };
+    if let Some(why) = struggling
+        && since >= PRESSURE_GAP
+    {
+        return Some(Due::Pressure(why.into()));
+    }
+    if critical && since >= CRITICAL_EVERY {
+        return Some(Due::Pressure("memory pressure: critical".into()));
+    }
+    (since >= every).then_some(Due::Periodic)
+}
+
 /// The LaunchAgent's process: restore once, then save in a loop. Errors are
-/// logged and the loop goes on.
+/// logged and the loop goes on. It never shows anything: what happens goes to
+/// its log.
 fn agent(
     selection: &str,
     backends: &[Box<dyn Backend>],
-    restore_first: bool,
-    save_every: Option<u64>,
+    (restore_first, save_every, on_pressure): (bool, Option<u64>, bool),
     store: &Store,
 ) -> Result<()> {
     store.rotate_log();
@@ -277,7 +351,7 @@ fn agent(
             // Also when it failed before touching a terminal (a config that
             // does not parse, an unreadable snapshot): auto-save must not wait
             // for it all boot, and a retry by hand finds the snapshot.
-            if let Err(e) = store.mark_login_restore_failed(&procs::boot()) {
+            if let Err(e) = store.mark_login_restore_tried(&procs::boot()) {
                 log!("could not record the failed restore: {e:#}");
             }
         }
@@ -285,14 +359,42 @@ fn agent(
     let Some(every) = save_every else {
         return Ok(());
     };
+    let every = Duration::from_secs(every.max(30));
     let mut notes = Notes::new(true);
+    let mut last_save = None;
+    let mut prev: Option<pressure::Load> = None;
+    // Kept until the save it calls for.
+    let mut struggling: Option<String> = None;
     loop {
-        if let Err(e) = save(backends, true, store, &mut notes) {
-            notes.note(format!("save failed: {e:#}"));
+        let load = if on_pressure {
+            pressure::sample()
+        } else {
+            None
+        };
+        if let Some(l) = &load
+            && let Some(why) = pressure::struggling(prev.as_ref(), l)
+        {
+            struggling = Some(why);
         }
-        notes.tick();
-        store.rotate_log();
-        std::thread::sleep(Duration::from_secs(every.max(30)));
+        let critical = load
+            .as_ref()
+            .is_some_and(|l| l.pressure == pressure::Level::Critical);
+        prev = load;
+        let now = SystemTime::now();
+        if let Some(d) = due(now, last_save, every, struggling.as_deref(), critical) {
+            let why = match &d {
+                Due::Pressure(why) => Some(why.as_str()),
+                Due::Periodic => None,
+            };
+            if let Err(e) = save(backends, true, store, &mut notes, why) {
+                notes.note(format!("save failed: {e:#}"));
+            }
+            notes.tick();
+            store.rotate_log();
+            last_save = Some(now);
+            struggling = None;
+        }
+        std::thread::sleep(POLL);
     }
 }
 
@@ -396,7 +498,15 @@ fn auto_save(
     }
 }
 
-fn save(backends: &[Box<dyn Backend>], auto: bool, store: &Store, notes: &mut Notes) -> Result<()> {
+/// Takes a snapshot and writes it. `why`: what made the agent save now, for
+/// the log line, when it was not the interval.
+fn save(
+    backends: &[Box<dyn Backend>],
+    auto: bool,
+    store: &Store,
+    notes: &mut Notes,
+    why: Option<&str>,
+) -> Result<()> {
     if auto && store.restoring() {
         notes.note("skip: a restore is running".into());
         return Ok(());
@@ -412,7 +522,10 @@ fn save(backends: &[Box<dyn Backend>], auto: bool, store: &Store, notes: &mut No
         }
         bail!("no supported terminal is running ({})", backend::names());
     };
-    let latest = store.latest().ok().flatten();
+    let latest = store.latest_readable();
+    // latest.json missing or damaged: rewritten even when nothing changed.
+    let repair = latest.as_ref().is_some_and(|l| l.fallback);
+    let latest = latest.map(|l| l.snap);
     carry_over(&mut snap, latest.as_ref(), &cap.errors);
     if snap.pane_count() == 0 {
         if auto {
@@ -422,15 +535,15 @@ fn save(backends: &[Box<dyn Backend>], auto: bool, store: &Store, notes: &mut No
         bail!("no open terminal to save");
     }
     if auto {
-        let (restored, tried) = (store.restored_boot(), store.login_restore_failed());
+        let (restored, tried) = (store.restored_boot(), store.login_restore_tried());
         match auto_save(
             latest.as_ref(),
             &snap,
             (restored.as_ref(), tried.as_ref()),
             launchd::restores_at_login,
         ) {
-            AutoSave::Write => {}
-            AutoSave::Unchanged => return Ok(()),
+            AutoSave::Unchanged if !repair => return Ok(()),
+            AutoSave::Write | AutoSave::Unchanged => {}
             AutoSave::WaitForRestore => {
                 notes.note("skip: waiting for the auto-restore of this boot".into());
                 return Ok(());
@@ -439,7 +552,8 @@ fn save(backends: &[Box<dyn Backend>], auto: bool, store: &Store, notes: &mut No
     }
     let path = store.write(&snap)?;
     if auto {
-        log!("saved {} → {}", summary(&snap), path.display());
+        let why = why.map(|w| format!(" ({w})")).unwrap_or_default();
+        log!("saved {} → {}{why}", summary(&snap), path.display());
     } else {
         // What is open is what the user wants back: after a reboot, no
         // longer the snapshot from before it.
@@ -581,7 +695,7 @@ fn auto_restore_skip(
     } else if restored.is_some_and(|r| r.same(boot)) {
         Some("already restored for this boot")
     } else if tried.is_some_and(|r| r.same(boot)) {
-        Some("the restore of this boot failed; `termrevive restore` retries it")
+        Some("the restore of this boot failed or was cut short; `termrevive restore` retries it")
     } else {
         None
     }
@@ -613,7 +727,7 @@ fn restore(args: &RestoreArgs, store: &Store) -> Result<()> {
         let snap = store
             .latest()?
             .context("no snapshot yet: run `termrevive save` first")?;
-        let (restored, tried) = (store.restored_boot(), store.login_restore_failed());
+        let (restored, tried) = (store.restored_boot(), store.login_restore_tried());
         if let Some(why) = auto_restore_skip(&snap, &boot, (restored.as_ref(), tried.as_ref())) {
             log!("skip: {why}");
             return Ok(());
@@ -716,6 +830,12 @@ fn replay(
     }
 
     let _lock = store.lock()?;
+    // Before touching any terminal: an agent killed half way through (out of
+    // memory, a panic, `install` replacing it) is started again by launchd,
+    // and must not open every window a second time.
+    if r.auto {
+        store.mark_login_restore_tried(r.boot)?;
+    }
     say(format!(
         "restoring {} from {}",
         summary(r.snap),
@@ -756,12 +876,11 @@ fn replay(
     // A restore of the whole snapshot is this boot's restore: auto-save may
     // go on, and the agent has nothing left to restore. Not when it failed,
     // or left a terminal out: a retry by hand must find the same snapshot.
-    // The one at login is not tried again during the boot either way.
+    // The one at login is not tried again during the boot either way (marked
+    // above).
     let restored: Vec<String> = groups.iter().map(|(b, _)| b.name().to_string()).collect();
     if failures.is_empty() && covers(r.snap, &restored) {
         store.mark_restored(r.boot)?;
-    } else if r.auto {
-        store.mark_login_restore_failed(r.boot)?;
     }
     if !failures.is_empty() {
         bail!("could not restore {}", failures.join(", "));
@@ -1183,6 +1302,9 @@ mod tests {
             String::new()
         }
         fn restore_window(&self, w: &WindowPlan, _: u64) -> Result<()> {
+            if self.name == "crash" {
+                panic!("the agent is killed half way through");
+            }
             if self.fails {
                 bail!("did not answer");
             }
@@ -1283,6 +1405,7 @@ mod tests {
             Some(boot(2, "B")),
             "the whole snapshot"
         );
+        assert_eq!(store.login_restore_tried(), None, "only the one at login");
     }
 
     #[test]
@@ -1322,7 +1445,7 @@ mod tests {
         let store = store::scratch("replay-login");
         assert!(replay_with(&groups(), &s, &store, (false, true)).is_err());
         assert_eq!(store.restored_boot(), None);
-        assert_eq!(store.login_restore_failed(), Some(boot(2, "B")));
+        assert_eq!(store.login_restore_tried(), Some(boot(2, "B")));
         let store = store::scratch("replay-login-ok");
         let one = || vec![(fake("ghostty", true, 0, false, &calls), one_window())];
         replay_with(
@@ -1333,6 +1456,145 @@ mod tests {
         )
         .unwrap();
         assert_eq!(store.restored_boot(), Some(boot(2, "B")));
+    }
+
+    #[test]
+    fn an_agent_killed_during_the_login_restore_does_not_restore_again() {
+        let store = store::scratch("replay-crash");
+        let calls = Calls::default();
+        let mut w = win("a", "/");
+        w[0].backend = "crash".into();
+        let before = snap(&boot(1, "A"), w);
+        let groups = vec![(fake("crash", true, 0, false, &calls), one_window())];
+        // Killed half way: neither success nor failure gets recorded after.
+        let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            replay_with(&groups, &before, &store, (false, true))
+        }));
+        assert!(killed.is_err());
+        assert_eq!(calls.borrow().as_slice(), ["crash: start"]);
+
+        // launchd starts the agent again.
+        let new = boot(2, "B");
+        let (restored, tried) = (store.restored_boot(), store.login_restore_tried());
+        assert_eq!(restored, None, "a retry by hand finds the same snapshot");
+        assert!(
+            auto_restore_skip(&before, &new, (restored.as_ref(), tried.as_ref())).is_some(),
+            "no second restore on top of the half-done one"
+        );
+        let fresh = snap(&new, win("zsh", "/"));
+        assert_eq!(
+            auto_save(Some(&before), &fresh, (None, tried.as_ref()), || true),
+            AutoSave::Write,
+            "auto-save does not wait for it"
+        );
+    }
+
+    #[test]
+    fn the_agent_saves_on_the_wall_clock_and_when_the_mac_struggles() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let every = Duration::from_secs(600);
+        let warn = Some("memory pressure: warn");
+        let pressure = |w: &str| Some(Due::Pressure(w.into()));
+
+        assert_eq!(due(t0, None, every, None, false), Some(Due::Periodic));
+        assert_eq!(due(at(599), Some(t0), every, None, false), None);
+        assert_eq!(
+            due(at(600), Some(t0), every, None, false),
+            Some(Due::Periodic)
+        );
+        // Woken from a night's sleep: due at once.
+        assert_eq!(
+            due(at(8 * 3600), Some(t0), every, None, false),
+            Some(Due::Periodic)
+        );
+        // A clock set back.
+        assert_eq!(
+            due(t0, Some(at(60)), every, None, false),
+            Some(Due::Periodic)
+        );
+
+        // Struggling: 90 s after the last save at the earliest.
+        assert_eq!(due(at(60), Some(t0), every, warn, false), None);
+        assert_eq!(
+            due(at(90), Some(t0), every, warn, false),
+            pressure("memory pressure: warn")
+        );
+        assert_eq!(
+            due(at(700), Some(t0), every, warn, false),
+            pressure("memory pressure: warn"),
+            "the reason is logged even when the interval passed too"
+        );
+        // Critical for long: every 5 minutes, not only once.
+        assert_eq!(due(at(299), Some(t0), every, None, true), None);
+        assert_eq!(
+            due(at(300), Some(t0), every, None, true),
+            pressure("memory pressure: critical")
+        );
+        // A shorter interval still applies.
+        let minute = Duration::from_secs(60);
+        assert_eq!(
+            due(at(60), Some(t0), minute, None, true),
+            Some(Due::Periodic)
+        );
+    }
+
+    #[test]
+    fn the_installed_agent_is_described() {
+        let c = |restore, save_every, on_pressure| launchd::AgentConfig {
+            restore,
+            save_every,
+            on_pressure,
+        };
+        assert_eq!(
+            describe(&c(true, Some(600), true)),
+            "restore at login, save every 600s and when the Mac struggles"
+        );
+        assert_eq!(describe(&c(false, Some(60), false)), "save every 60s");
+        assert_eq!(describe(&c(true, None, false)), "restore at login");
+    }
+
+    /// The agent runs unattended all day: it never shows anything, and never
+    /// brings a terminal to the front. What it does goes to its log; the one
+    /// notice users see is macOS' own, when the agent is installed. Reads run
+    /// every few minutes and must not take the focus; a restore starts a
+    /// terminal with `open -b` and needs no `activate` either. The words
+    /// looked for are spelled in pieces, so that this file does not match.
+    #[test]
+    fn nothing_posts_a_notification_or_steals_the_focus() {
+        fn sources(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+            for p in std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()) {
+                if p.is_dir() {
+                    sources(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&src, &mut files);
+        assert!(files.len() > 10, "{files:?}");
+        let notify = [
+            concat!("display ", "notification"),
+            concat!("display ", "dialog"),
+            concat!("display ", "alert"),
+            concat!("NSUser", "Notification"),
+            concat!("UNUser", "Notification"),
+            concat!("terminal-", "notifier"),
+        ];
+        for f in &files {
+            let text = std::fs::read_to_string(f).unwrap();
+            for n in notify {
+                assert!(!text.contains(n), "{}: {n}", f.display());
+            }
+            if f.starts_with(src.join("backend")) {
+                let activate = text
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|w| w == concat!("activ", "ate"));
+                assert!(!activate, "{}", f.display());
+            }
+        }
     }
 
     #[test]

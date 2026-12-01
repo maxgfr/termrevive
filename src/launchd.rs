@@ -1,7 +1,9 @@
 //! The optional LaunchAgent: one long-lived `termrevive agent`, started once at
 //! login, which restores (when enabled) and then saves in a loop. A job that
 //! launchd starts again every few minutes gets re-registered by macOS'
-//! Background Task Management on each launch, so it stays a single process.
+//! Background Task Management on each launch, so it stays a single process;
+//! and `install` leaves an agent that is already as asked alone, since
+//! registering it again shows macOS' "background item added" notice.
 
 use crate::exec;
 use crate::store;
@@ -20,6 +22,8 @@ pub const LEGACY_LABELS: [&str; 2] = ["com.termrevive.save", "com.termrevive.res
 pub struct AgentConfig {
     pub restore: bool,
     pub save_every: Option<u64>,
+    /// Also save when the Mac starts struggling (see `pressure`).
+    pub on_pressure: bool,
 }
 
 pub fn plist_path(label: &str) -> Result<PathBuf> {
@@ -77,6 +81,28 @@ fn env_dict(env: &[(String, String)]) -> String {
     s + "\t</dict>\n"
 }
 
+/// What the plist says of the binary it runs (`exe`, resolved: the file
+/// itself). launchd ignores it; it makes the plist differ when the binary
+/// changes behind the same path (`brew upgrade`, `cargo install`), so that
+/// `install` registers the agent again: until then it runs the previous
+/// binary, and macOS may refuse to launch the new one.
+fn binary_stamp(exe: &Path) -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    let file = fs::metadata(exe).ok().and_then(|m| {
+        let at = m
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some(format!(
+            ", binary of {} bytes modified at {}",
+            m.len(),
+            at.as_secs()
+        ))
+    });
+    format!("termrevive {version}{}", file.unwrap_or_default())
+}
+
 fn plist(
     label: &str,
     exe: &Path,
@@ -84,6 +110,7 @@ fn plist(
     env: &[(String, String)],
     trigger: &str,
     log: &Path,
+    stamp: &str,
 ) -> String {
     let mut argv = format!(
         "\t\t<string>{}</string>\n",
@@ -97,6 +124,7 @@ fn plist(
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- {stamp} -->
 <plist version="1.0">
 <dict>
 	<key>Label</key>
@@ -145,8 +173,21 @@ fn bootout(label: &str) {
     }
 }
 
-fn install_one(label: &str, body: &str) -> Result<PathBuf> {
+/// Whether the plist on disk (`current`) is already `body` and launchd has
+/// the job loaded: then there is nothing to do. Loading it again would make
+/// macOS' Background Task Management register it anew, and show its
+/// "background item added" notice for nothing.
+fn up_to_date(current: Option<&[u8]>, body: &str, loaded: impl FnOnce() -> bool) -> bool {
+    current == Some(body.as_bytes()) && loaded()
+}
+
+/// Writes and loads the job `label`; returns its plist, and whether it was
+/// left as it was, being up to date.
+fn install_one(label: &str, body: &str) -> Result<(PathBuf, bool)> {
     let path = plist_path(label)?;
+    if up_to_date(fs::read(&path).ok().as_deref(), body, || loaded(label)) {
+        return Ok((path, true));
+    }
     fs::create_dir_all(path.parent().unwrap())?;
     bootout(label);
     fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
@@ -164,7 +205,7 @@ fn install_one(label: &str, body: &str) -> Result<PathBuf> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(path)
+    Ok((path, false))
 }
 
 /// The binary path the agents run. A Homebrew keg path
@@ -193,6 +234,9 @@ fn agent_args(config: &AgentConfig) -> Vec<String> {
         args.push("--save-every".into());
         args.push(every.to_string());
     }
+    if config.on_pressure {
+        args.push("--on-pressure".into());
+    }
     args
 }
 
@@ -206,6 +250,8 @@ fn parse_agent_args(args: &[String]) -> Option<AgentConfig> {
             .position(|a| a == "--save-every")
             .and_then(|i| rest.get(i + 1))
             .and_then(|v| v.parse().ok()),
+        // Absent from the plists of termrevive ≤ 1.4: saves on the interval only.
+        on_pressure: rest.iter().any(|a| a == "--on-pressure"),
     })
 }
 
@@ -244,14 +290,25 @@ fn remove(label: &str) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// Installs the agent (replacing any previous one, legacy agents included).
-/// Returns the plist written and the legacy plists removed.
-pub fn install(config: &AgentConfig) -> Result<(PathBuf, Vec<PathBuf>)> {
+/// What [`install`] did.
+pub struct Installed {
+    /// The agent's plist.
+    pub path: PathBuf,
+    /// Legacy plists removed.
+    pub removed: Vec<PathBuf>,
+    /// The agent was already installed as asked, and left alone.
+    pub unchanged: bool,
+}
+
+/// Installs the agent (replacing any previous one, legacy agents included),
+/// unless it is already installed as asked.
+pub fn install(config: &AgentConfig) -> Result<Installed> {
     let mut removed = Vec::new();
     for label in LEGACY_LABELS {
         removed.extend(remove(label)?);
     }
-    let exe = stable_exe(&std::env::current_exe()?.canonicalize()?);
+    let real = std::env::current_exe()?.canonicalize()?;
+    let exe = stable_exe(&real);
     let logs = store::state_dir().join("logs");
     fs::create_dir_all(&logs)?;
     // Started once at login; restarted only if it crashes.
@@ -265,8 +322,14 @@ pub fn install(config: &AgentConfig) -> Result<(PathBuf, Vec<PathBuf>)> {
         &env_overrides(),
         trigger,
         &logs.join("agent.log"),
+        &binary_stamp(&real),
     );
-    Ok((install_one(AGENT_LABEL, &body)?, removed))
+    let (path, unchanged) = install_one(AGENT_LABEL, &body)?;
+    Ok(Installed {
+        path,
+        removed,
+        unchanged,
+    })
 }
 
 /// Removes the agent and any legacy agent.
@@ -291,6 +354,7 @@ mod tests {
             &[],
             "",
             Path::new("/tmp/l"),
+            "termrevive 0",
         );
         assert!(p.contains(
             "<string>/bin/a&amp;b</string>\n\t\t<string>save</string>\n\t\t<string>--auto</string>"
@@ -303,15 +367,23 @@ mod tests {
         for config in [
             AgentConfig {
                 restore: true,
+                save_every: Some(600),
+                on_pressure: true,
+            },
+            AgentConfig {
+                restore: true,
                 save_every: Some(120),
+                on_pressure: false,
             },
             AgentConfig {
                 restore: false,
                 save_every: Some(60),
+                on_pressure: true,
             },
             AgentConfig {
                 restore: true,
                 save_every: None,
+                on_pressure: false,
             },
         ] {
             let mut args = vec!["/opt/homebrew/bin/termrevive".to_string()];
@@ -322,6 +394,65 @@ mod tests {
             parse_agent_args(&["termrevive".into(), "save".into()]),
             None
         );
+        // The plist of an agent installed by termrevive 1.4.
+        let old: Vec<String> = [
+            "/bin/termrevive",
+            "agent",
+            "--restore",
+            "--save-every",
+            "120",
+        ]
+        .map(String::from)
+        .into();
+        assert_eq!(
+            parse_agent_args(&old),
+            Some(AgentConfig {
+                restore: true,
+                save_every: Some(120),
+                on_pressure: false,
+            })
+        );
+    }
+
+    #[test]
+    fn an_agent_installed_as_asked_is_left_alone() {
+        let body = "<plist/>";
+        let unloaded = || false;
+        assert!(up_to_date(Some(b"<plist/>"), body, || true));
+        assert!(!up_to_date(Some(b"<plist/>"), body, unloaded), "not loaded");
+        let never = || -> bool { panic!("launchctl is asked only when the file matches") };
+        assert!(!up_to_date(Some(b"<plist>old</plist>"), body, never));
+        assert!(!up_to_date(None, body, never));
+    }
+
+    #[test]
+    fn a_new_binary_changes_the_plist() {
+        let file = std::env::temp_dir().join(format!("termrevive-stamp-{}", std::process::id()));
+        fs::write(&file, "v1").unwrap();
+        let before = binary_stamp(&file);
+        assert!(
+            before.starts_with(&format!(
+                "termrevive {}, binary of 2 bytes",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{before}"
+        );
+        fs::write(&file, "v1.1").unwrap();
+        let after = binary_stamp(&file);
+        let _ = fs::remove_file(&file);
+        assert_ne!(before, after);
+        let body = |stamp: &str| {
+            plist(
+                AGENT_LABEL,
+                Path::new("/bin/x"),
+                &[],
+                &[],
+                "",
+                Path::new("/l"),
+                stamp,
+            )
+        };
+        assert_ne!(body(&before), body(&after));
     }
 
     #[test]
@@ -344,7 +475,7 @@ mod tests {
         let p = plist(
             AGENT_LABEL,
             Path::new("/bin/x"),
-            &["agent", "--restore", "--save-every", "120"],
+            &["agent", "--restore", "--save-every", "600", "--on-pressure"],
             &[
                 (
                     "XDG_STATE_HOME".to_string(),
@@ -354,6 +485,7 @@ mod tests {
             ],
             trigger,
             Path::new("/tmp/l"),
+            &binary_stamp(Path::new("/bin/ls")),
         );
         assert!(p.contains(
             "\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>XDG_STATE_HOME</key>\n\t\t<string>/Users/me/a &lt;b&gt; &amp; c</string>\n"

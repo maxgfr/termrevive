@@ -84,21 +84,39 @@ the day, they still point to it). A restore that fails, by hand or at login,
 leaves this as it was, so a retry by hand restores the same snapshot. Snapshots and the log are readable by their owner
 only: command lines can carry secrets.
 
+Past 30 snapshots, the oldest are removed, except the one with the most panes
+from the last day when the latest has fewer: a terminal that stays half
+readable cannot push the last complete snapshot out. A `latest.json` that no
+longer parses is replaced by the next save, which compares with the newest
+snapshot that does.
+
 ### Automatic (optional)
 
 ```sh
-termrevive install                 # restore at login, then save every 2 min
+termrevive install                 # restore at login, then save every 10 min and when the Mac struggles
 termrevive install --auto-save     # save only (--interval to change the period)
 termrevive install --auto-restore  # restore only
+termrevive install --no-pressure   # save on the interval only
 termrevive uninstall
 ```
 
 `install` sets up one LaunchAgent, `com.termrevive.agent`: a single process
-started at login, which restores and then saves in a loop. macOS shows its
-"background activity" notification once, when it is installed — not on every
-save (agents of termrevive ≤ 1.2 were relaunched every 2 minutes and could
-trigger it each time; `install` replaces them).
+started at login, which restores and then saves in a loop. termrevive never
+shows a notification; everything goes to its log. macOS itself shows its
+"background item" notice once, when the agent is installed or its binary
+changes — not on every save (agents of termrevive ≤ 1.2 were relaunched every
+2 minutes and could trigger it each time; `install` replaces them). Running
+`install` again with nothing changed does nothing.
 
+- Auto-save runs every 10 minutes (`--interval`, 30 s at least), and also as
+  soon as the Mac starts struggling — memory pressure rising to warn or
+  critical, or the load reaching twice the number of cores — at most every
+  90 s, and every 5 minutes while memory pressure stays critical: a Mac short
+  of memory may end in a forced reboot. The log says why such a save happened
+  (`saved … (memory pressure: warn)`). The timer follows the wall clock, so a
+  save that came due while the Mac slept happens right after it wakes.
+  Snapshots are flushed to the disk itself (`F_FULLFSYNC`), so a forced reboot
+  right after a save keeps it.
 - Auto-save writes only when something changed, never while a restore runs,
   never when no terminal runs, and — when auto-restore is on — not after a
   reboot until that boot's restore has happened (the automatic one, or a
@@ -106,7 +124,8 @@ trigger it each time; `install` replaces them).
   can't overwrite the snapshot you want back. A terminal that runs but cannot
   be read keeps its windows from the previous snapshot.
 - Auto-restore runs at login, only from a snapshot of a previous boot, once per
-  boot (not tried again if it fails: `termrevive restore` retries it). It
+  boot (not tried again if it fails or the agent is killed during it:
+  `termrevive restore` retries it). It
   starts each terminal if needed and closes its blank startup window.
   Installing it also applies `doctor --fix`.
 - Log: `~/.local/state/termrevive/logs/agent.log`. A skip or a warning is

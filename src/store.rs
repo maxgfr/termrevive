@@ -11,9 +11,14 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 const KEEP: usize = 30;
+/// Beyond [`KEEP`], the fullest snapshot written within this span is kept too.
+const KEEP_FULLEST_FOR: Duration = Duration::from_secs(24 * 3600);
+/// A temporary file this old was left by a write that crashed: a write in
+/// progress takes well under a second.
+const STALE_TMP: Duration = Duration::from_secs(3600);
 /// Past this size the agent's log is moved to `agent.log.1`.
 const LOG_MAX: u64 = 1 << 20;
 
@@ -40,7 +45,10 @@ fn create_dir(dir: &Path) -> Result<()> {
 }
 
 /// Writes `bytes` to `path` (mode 0600) through a temporary file, so that a
-/// reader never sees half of it.
+/// reader never sees half of it, and flushes it to the disk before and after
+/// the rename: a forced reboot right after a save must find the new file, not
+/// an empty one or none (APFS may otherwise persist the rename before the
+/// data).
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     // Named after the process: a manual save and the agent's can overlap.
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
@@ -51,15 +59,84 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
             .truncate(true)
             .mode(0o600)
             .open(&tmp)?;
-        f.write_all(bytes)
+        f.write_all(bytes)?;
+        full_sync(&f)
     };
     write().with_context(|| format!("writing {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
+    fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
+    // The rename lives in the directory. Best effort: the file itself is safe.
+    if let Some(dir) = path.parent()
+        && let Ok(d) = fs::File::open(dir)
+    {
+        let _ = full_sync(&d);
+    }
+    Ok(())
+}
+
+/// Flushes `f` to the disk itself. On macOS `fsync` only hands the data to
+/// the drive, whose cache a power loss empties; `F_FULLFSYNC` asks the drive
+/// to write it out. Some file systems refuse it: then `fsync`.
+fn full_sync(f: &fs::File) -> std::io::Result<()> {
+    // SAFETY: the descriptor stays open for the duration of the call.
+    if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_FULLFSYNC) } == 0 {
+        return Ok(());
+    }
+    f.sync_all()
+}
+
+/// Removes the temporary files of `dir` older than [`STALE_TMP`], left by a
+/// write that crashed. A fresh one may be another process' write in progress.
+fn remove_stale_tmp(dir: &Path, now: SystemTime) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for p in entries.flatten().map(|e| e.path()) {
+        let stale = p.extension().is_some_and(|x| x == "tmp")
+            && fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .is_ok_and(|at| now.duration_since(at).is_ok_and(|d| d > STALE_TMP));
+        if stale {
+            let _ = fs::remove_file(&p);
+        }
+    }
 }
 
 /// Makes `path` readable by its owner only, if it exists.
 pub fn make_private(path: &Path) {
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+/// A snapshot read back, with its bytes as they are on disk.
+pub struct Readable {
+    pub snap: Snapshot,
+    bytes: Vec<u8>,
+    /// Read from `snapshots/`, as `latest.json` is missing or does not parse.
+    pub fallback: bool,
+}
+
+/// Among `old`, the snapshots past [`KEEP`], the one to keep anyway: the one
+/// with the most panes written within [`KEEP_FULLEST_FOR`], if it has more
+/// than the snapshot just written (`panes`). A terminal that stays half
+/// readable, or windows closed by a crash, would otherwise push the last
+/// complete snapshot out after 30 saves. Only those old files are parsed, and
+/// at most one survives each write, so the directory stays at 31.
+fn fullest_recent(old: &[PathBuf], panes: usize, now: SystemTime) -> Option<&PathBuf> {
+    let recent = |p: &Path| {
+        fs::metadata(p)
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| now.duration_since(at).is_ok_and(|d| d < KEEP_FULLEST_FOR))
+    };
+    let mut best: Option<(usize, &PathBuf)> = None;
+    for p in old.iter().filter(|p| recent(p)) {
+        let Ok(n) = read(p).map(|s| s.pane_count()) else {
+            continue;
+        };
+        // Newest first: a later one only wins with strictly more panes.
+        if n > panes && best.is_none_or(|(b, _)| n > b) {
+            best = Some((n, p));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 /// The state directory: snapshots, markers, the restore lock and the logs.
@@ -109,6 +186,34 @@ impl Store {
         }
     }
 
+    /// The newest snapshot that can be read: `latest.json`, or, when it is
+    /// missing or does not parse (a disk that lost it, a hand edit), the
+    /// newest file of `snapshots/` that does. Saves compare with it and carry
+    /// unreadable terminals over from it; a damaged `latest.json` must not
+    /// make them forget what was saved.
+    pub fn latest_readable(&self) -> Option<Readable> {
+        let parse = |bytes: Vec<u8>| {
+            let snap = serde_json::from_slice::<Snapshot>(&bytes).ok()?.normalize();
+            Some((bytes, snap))
+        };
+        if let Some((bytes, snap)) = fs::read(self.latest_path()).ok().and_then(parse) {
+            return Some(Readable {
+                snap,
+                bytes,
+                fallback: false,
+            });
+        }
+        self.list()
+            .ok()?
+            .into_iter()
+            .find_map(|p| fs::read(p).ok().and_then(parse))
+            .map(|(bytes, snap)| Readable {
+                snap,
+                bytes,
+                fallback: true,
+            })
+    }
+
     /// The last snapshot of the boot before the one that saved last.
     pub fn previous_boot(&self) -> Result<Option<Snapshot>> {
         let p = self.previous_boot_path();
@@ -129,23 +234,27 @@ impl Store {
         // Directories made by termrevive ≤ 1.3.1 were readable by everyone.
         for d in [&self.dir, &dir] {
             let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
+            remove_stale_tmp(d, SystemTime::now());
         }
         // Read once: the bytes kept are those of the boot compared.
-        if let Ok(bytes) = fs::read(self.latest_path())
-            && let Ok(latest) = serde_json::from_slice::<Snapshot>(&bytes)
-            && !latest.boot().same(&snap.boot())
+        if let Some(latest) = self.latest_readable()
+            && !latest.snap.boot().same(&snap.boot())
         {
-            atomic_write(&self.previous_boot_path(), &bytes)?;
+            atomic_write(&self.previous_boot_path(), &latest.bytes)?;
         }
         let json = serde_json::to_vec_pretty(snap)?;
         let path = dir.join(format!("{}.json", snap.taken_at.format("%Y%m%d-%H%M%S")));
         atomic_write(&path, &json)?;
         atomic_write(&self.latest_path(), &json)?;
-        for (i, old) in self.list()?.into_iter().enumerate() {
-            if i >= KEEP {
-                let _ = fs::remove_file(old);
-            } else if fs::metadata(&old).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
-                make_private(&old);
+        let all = self.list()?;
+        let (kept, old) = all.split_at(all.len().min(KEEP));
+        let fullest = fullest_recent(old, snap.pane_count(), SystemTime::now());
+        for p in old.iter().filter(|p| Some(*p) != fullest) {
+            let _ = fs::remove_file(p);
+        }
+        for p in kept.iter().chain(fullest) {
+            if fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
+                make_private(p);
             }
         }
         Ok(path)
@@ -170,13 +279,17 @@ impl Store {
         self.write_boot("saved-by-hand", boot)
     }
 
-    /// The boot whose restore at login ran and failed: it is not tried again
-    /// during that boot, yet the boot does not count as restored.
-    pub fn login_restore_failed(&self) -> Option<Boot> {
+    /// The boot whose restore at login started: it is not tried again during
+    /// that boot, whether it failed or was cut short (the agent killed half
+    /// way and restarted by launchd would otherwise open every window twice).
+    /// The boot only counts as restored once [`Store::mark_restored`] says so.
+    /// The file keeps the name it had when only a failure wrote it, so that
+    /// an agent upgraded during the boot still finds it.
+    pub fn login_restore_tried(&self) -> Option<Boot> {
         self.read_boot("login-restore-failed")
     }
 
-    pub fn mark_login_restore_failed(&self, boot: &Boot) -> Result<()> {
+    pub fn mark_login_restore_tried(&self, boot: &Boot) -> Result<()> {
         self.write_boot("login-restore-failed", boot)
     }
 
@@ -358,7 +471,6 @@ pub fn empty_snapshot(boot: &Boot) -> Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn boot(time: i64, session: &str) -> Boot {
         Boot {
@@ -420,6 +532,122 @@ mod tests {
         assert!(store.previous_boot_age().unwrap() < Duration::from_secs(60));
     }
 
+    fn set_mtime(p: &Path, at: SystemTime) {
+        fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    #[test]
+    fn writes_leave_no_temporary_file_and_clear_stale_ones() {
+        let store = scratch("tmp");
+        let dir = store.snapshots_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let now = SystemTime::now();
+        let crashed = dir.join("20260101-000000.json.123.tmp");
+        let crashed_latest = store.dir.join("latest.json.123.tmp");
+        let in_progress = store.dir.join("latest.json.456.tmp");
+        for p in [&crashed, &crashed_latest, &in_progress] {
+            fs::write(p, "{").unwrap();
+        }
+        for p in [&crashed, &crashed_latest] {
+            set_mtime(p, now - Duration::from_secs(2 * 3600));
+        }
+        store.write(&empty_snapshot(&boot(1, "A"))).unwrap();
+        assert!(!crashed.exists() && !crashed_latest.exists());
+        assert!(in_progress.exists(), "another writer's, still fresh");
+        let tmp: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "tmp"))
+            .collect();
+        assert!(tmp.is_empty(), "{tmp:?}");
+        assert!(store.latest().unwrap().is_some());
+    }
+
+    #[test]
+    fn a_damaged_latest_falls_back_to_the_newest_readable_snapshot() {
+        let store = scratch("damaged");
+        assert!(store.latest_readable().is_none(), "nothing saved yet");
+        let mut before = empty_snapshot(&boot(1, "A"));
+        before.taken_at -= chrono::Duration::days(1);
+        let written = store.write(&before).unwrap();
+        // A newer file that does not parse either.
+        let newer = store.snapshots_dir().join("29991231-000000.json");
+        fs::write(&newer, "garbage").unwrap();
+        fs::write(store.latest_path(), "{ not json").unwrap();
+
+        let r = store.latest_readable().unwrap();
+        assert!(r.fallback);
+        assert_eq!(r.snap.boot(), boot(1, "A"));
+        assert_eq!(r.bytes, fs::read(&written).unwrap());
+
+        // The first save after the reboot still keeps the previous boot.
+        store.write(&empty_snapshot(&boot(2, "B"))).unwrap();
+        assert_eq!(store.previous_boot().unwrap().unwrap().boot(), boot(1, "A"));
+        let r = store.latest_readable().unwrap();
+        assert!(!r.fallback, "latest.json was written anew");
+        assert_eq!(r.snap.boot(), boot(2, "B"));
+    }
+
+    fn with_panes(boot: &Boot, n: usize) -> Snapshot {
+        use crate::model::{Pane, Tab, Window};
+        let pane = Pane {
+            title: String::new(),
+            cwd: "/".into(),
+            program: None,
+        };
+        Snapshot {
+            windows: vec![Window {
+                backend: "ghostty".into(),
+                orphans: false,
+                tabs: vec![Tab {
+                    title: String::new(),
+                    selected: true,
+                    panes: vec![pane; n],
+                }],
+            }],
+            ..empty_snapshot(boot)
+        }
+    }
+
+    #[test]
+    fn degraded_saves_do_not_push_out_the_fullest_recent_snapshot() {
+        let store = scratch("fullest");
+        let now = SystemTime::now();
+        // A complete layout, then a terminal that stays half readable.
+        let mut full = with_panes(&boot(1, "A"), 8);
+        full.taken_at -= chrono::Duration::hours(2);
+        let full_path = store.write(&full).unwrap();
+        set_mtime(&full_path, now - Duration::from_secs(2 * 3600));
+        for i in 0..KEEP + 5 {
+            let mut s = with_panes(&boot(1, "A"), 2);
+            s.taken_at -= chrono::Duration::seconds(100 - i as i64);
+            store.write(&s).unwrap();
+        }
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), KEEP + 1);
+        assert!(list.contains(&full_path));
+        assert_eq!(mode(&full_path), 0o600);
+
+        // A snapshot with as many panes again: the old one goes like any other.
+        store.write(&with_panes(&boot(1, "A"), 8)).unwrap();
+        assert!(!store.list().unwrap().contains(&full_path));
+        assert_eq!(store.list().unwrap().len(), KEEP);
+
+        // Past a day, a fuller snapshot is not kept either.
+        store.write(&full).unwrap();
+        let old = [full_path.clone()];
+        set_mtime(&full_path, now - Duration::from_secs(2 * 24 * 3600));
+        assert_eq!(fullest_recent(&old, 2, now), None);
+        set_mtime(&full_path, now - Duration::from_secs(3600));
+        assert_eq!(fullest_recent(&old, 2, now), Some(&full_path));
+        assert_eq!(fullest_recent(&old, 8, now), None, "not fuller");
+    }
+
     #[test]
     fn files_of_older_versions_become_private() {
         let store = scratch("private");
@@ -450,9 +678,9 @@ mod tests {
         };
         store.mark_saved_by_hand(&no_session).unwrap();
         assert_eq!(store.saved_by_hand(), Some(no_session));
-        assert_eq!(store.login_restore_failed(), None);
-        store.mark_login_restore_failed(&boot(5, "E")).unwrap();
-        assert_eq!(store.login_restore_failed(), Some(boot(5, "E")));
+        assert_eq!(store.login_restore_tried(), None);
+        store.mark_login_restore_tried(&boot(5, "E")).unwrap();
+        assert_eq!(store.login_restore_tried(), Some(boot(5, "E")));
     }
 
     #[test]
@@ -465,12 +693,7 @@ mod tests {
         for (name, ago) in [("20261025-025900.json", 120), ("20261025-020100.json", 0)] {
             let p = dir.join(name);
             fs::write(&p, "{}").unwrap();
-            fs::File::options()
-                .write(true)
-                .open(&p)
-                .unwrap()
-                .set_modified(now - Duration::from_secs(ago))
-                .unwrap();
+            set_mtime(&p, now - Duration::from_secs(ago));
         }
         let names: Vec<String> = store
             .list()
