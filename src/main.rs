@@ -92,8 +92,9 @@ enum Cmd {
         /// the load reaches twice the core count.
         #[arg(long)]
         no_pressure: bool,
-        /// Start the agent from the shell (zsh, bash or fish: `$SHELL`)
-        /// instead of a LaunchAgent: no "background item" notice from macOS.
+        /// Start the agent from the shell (`$SHELL`: zsh, bash, fish, sh,
+        /// dash, ksh, tcsh or csh) instead of a LaunchAgent: no "background
+        /// item" notice from macOS.
         #[arg(long)]
         shell: bool,
     },

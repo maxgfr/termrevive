@@ -219,7 +219,6 @@ pub struct ShellInstalled {
 pub fn install_shell(config: &AgentConfig, store: &Store) -> Result<ShellInstalled> {
     let sh = Shell::from_env()?;
     let dirs = Dirs::from_env()?;
-    let removed = launchd::uninstall()?;
     let real = std::env::current_exe()?.canonicalize()?;
     let exe = launchd::stable_exe(&real);
     let mut targets: Vec<(Shell, PathBuf)> = shell::rc_files(sh, &dirs)
@@ -231,9 +230,15 @@ pub fn install_shell(config: &AgentConfig, store: &Store) -> Result<ShellInstall
             targets.push((other, path));
         }
     }
+    // Every block first: a path the shell cannot run leaves everything as it was.
+    let blocks = targets
+        .iter()
+        .map(|(s, _)| shell::block(*s, &exe, config))
+        .collect::<Result<Vec<_>>>()?;
+    let removed = launchd::uninstall()?;
     let mut changed = false;
-    for (s, path) in &targets {
-        changed |= shell::install(path, &shell::block(*s, &exe, config))?;
+    for ((_, path), block) in targets.iter().zip(&blocks) {
+        changed |= shell::install(path, block)?;
     }
     let args = launchd::agent_args(config);
     let current = store.running_agent().is_some_and(|a| {

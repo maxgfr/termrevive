@@ -4,7 +4,8 @@
 //! no "background item" notice; the agent starts with the first terminal
 //! instead of at login. The block is the only part of the file termrevive
 //! writes: installing again replaces it in place, uninstalling takes it out,
-//! and everything around it stays byte for byte.
+//! and everything around it stays byte for byte. The shells are those macOS
+//! lists in `/etc/shells` (zsh, bash, sh, dash, ksh, tcsh, csh) and fish.
 
 use crate::launchd::{self, AgentConfig};
 use anyhow::{Context, Result, bail};
@@ -23,6 +24,19 @@ pub enum Shell {
     Zsh,
     Bash,
     Fish,
+    /// sh and dash.
+    Sh,
+    Ksh,
+    /// tcsh and csh, which on macOS is tcsh: they read the same files.
+    Csh,
+}
+
+/// The language a block is written in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Syntax {
+    Sh,
+    Fish,
+    Csh,
 }
 
 impl Shell {
@@ -37,10 +51,21 @@ impl Shell {
             "zsh" => Ok(Shell::Zsh),
             "bash" => Ok(Shell::Bash),
             "fish" => Ok(Shell::Fish),
+            "sh" | "dash" => Ok(Shell::Sh),
+            "ksh" => Ok(Shell::Ksh),
+            "tcsh" | "csh" => Ok(Shell::Csh),
             _ => bail!(
-                "the shell hook supports zsh, bash and fish, not `{name}` ($SHELL is {path}); \
-                 `termrevive install` sets up a LaunchAgent instead"
+                "the shell hook supports zsh, bash, fish, sh, dash, ksh, tcsh and csh, \
+                 not `{name}` ($SHELL is {path}); `termrevive install` sets up a LaunchAgent instead"
             ),
+        }
+    }
+
+    fn syntax(self) -> Syntax {
+        match self {
+            Shell::Zsh | Shell::Bash | Shell::Sh | Shell::Ksh => Syntax::Sh,
+            Shell::Fish => Syntax::Fish,
+            Shell::Csh => Syntax::Csh,
         }
     }
 
@@ -90,6 +115,12 @@ impl Dirs {
     fn bash_logins(&self) -> [PathBuf; 3] {
         [".bash_profile", ".bash_login", ".profile"].map(|f| self.home.join(f))
     }
+
+    /// What tcsh (and csh) reads in every shell, login or not: `.tcshrc`, or
+    /// `.cshrc` when there is none.
+    fn cshrcs(&self) -> [PathBuf; 2] {
+        [".tcshrc", ".cshrc"].map(|f| self.home.join(f))
+    }
 }
 
 /// Whether a bash startup file sources `.bashrc` (`. ~/.bashrc`, `source
@@ -114,10 +145,24 @@ fn sources_bashrc(text: &str) -> bool {
 /// `.bash_profile` (or `.bash_login`, or `.profile`: the first that exists)
 /// instead; both get it unless that file already sources `.bashrc`. With
 /// none of them, the hook creates `.bash_profile`.
+///
+/// sh and dash read `.profile` as login shells, which terminals start, and
+/// only `$ENV` otherwise (unset by default: a non-login `sh -i` runs no
+/// hook). ksh93 reads `.profile` as a login shell, then, when interactive,
+/// `$ENV`, `.kshrc` by default: both get the hook, so that terminals still
+/// run it when `$ENV` names another file. A login ksh then runs it twice;
+/// the second run finds the agent started. tcsh and csh read `.tcshrc`, else
+/// `.cshrc`, in every shell, login or not.
 pub fn rc_files(shell: Shell, dirs: &Dirs) -> Vec<PathBuf> {
     match shell {
         Shell::Zsh => vec![dirs.zshrc()],
         Shell::Fish => vec![dirs.fish()],
+        Shell::Sh => vec![dirs.home.join(".profile")],
+        Shell::Ksh => vec![dirs.home.join(".profile"), dirs.home.join(".kshrc")],
+        Shell::Csh => {
+            let [tcshrc, cshrc] = dirs.cshrcs();
+            vec![if tcshrc.exists() { tcshrc } else { cshrc }]
+        }
         Shell::Bash => {
             let rc = dirs.home.join(".bashrc");
             match dirs.bash_logins().into_iter().find(|p| p.exists()) {
@@ -139,6 +184,8 @@ pub fn candidates(dirs: &Dirs) -> Vec<(Shell, PathBuf)> {
         (Shell::Bash, dirs.home.join(".bashrc")),
     ];
     all.extend(dirs.bash_logins().map(|p| (Shell::Bash, p)));
+    all.push((Shell::Ksh, dirs.home.join(".kshrc")));
+    all.extend(dirs.cshrcs().map(|p| (Shell::Csh, p)));
     all.push((Shell::Fish, dirs.fish()));
     let mut seen = std::collections::HashSet::new();
     all.retain(|(_, p)| seen.insert(p.clone()));
@@ -156,14 +203,22 @@ fn fish_quote(s: &str) -> String {
     format!("'{}'", s.replace('\\', r"\\").replace('\'', r"\'"))
 }
 
-fn unquote(shell: Shell, s: &str) -> String {
+/// `s` as one word for csh: single-quoted, as for sh, but csh substitutes
+/// history (`!`) even there, and in `.tcshrc` too: each `!` takes a
+/// backslash, which tcsh removes, even after another backslash.
+fn csh_quote(s: &str) -> String {
+    sh_quote(s).replace('!', r"\!")
+}
+
+fn unquote(syntax: Syntax, s: &str) -> String {
     let s = s.trim();
     let Some(inner) = s.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) else {
         return s.to_string();
     };
-    match shell {
-        Shell::Fish => inner.replace(r"\'", "'").replace(r"\\", r"\"),
-        _ => inner.replace(r"'\''", "'"),
+    match syntax {
+        Syntax::Fish => inner.replace(r"\'", "'").replace(r"\\", r"\"),
+        Syntax::Sh => inner.replace(r"'\''", "'"),
+        Syntax::Csh => inner.replace(r"'\''", "'").replace(r"\!", "!"),
     }
 }
 
@@ -178,13 +233,19 @@ fn hook_args(config: &AgentConfig) -> String {
 /// shell start (the agent's lock answers at once), never prints anything and
 /// never fails the shell: not interactive, over ssh (no GUI session whose
 /// terminals it could drive), with `TERMREVIVE_NO_AGENT` set, or with the
-/// binary gone, it does nothing. sh syntax, for whichever of zsh, bash or sh
-/// (`.profile`) reads it.
-pub fn block(shell: Shell, exe: &Path, config: &AgentConfig) -> String {
+/// binary gone, it does nothing. One sh block serves every shell that may
+/// read the file (`.profile`: bash, sh, dash, ksh). csh has no `$-`: its
+/// test is `$?prompt`, which tcsh sets when it reads commands from its input
+/// (a terminal), not for `-c` or a script. A path with a line break is
+/// refused: the block is read back line by line.
+pub fn block(shell: Shell, exe: &Path, config: &AgentConfig) -> Result<String> {
     let exe = exe.to_string_lossy();
+    if exe.contains('\n') {
+        bail!("the shell hook cannot run {exe:?}: its path has a line break");
+    }
     let args = hook_args(config);
-    match shell {
-        Shell::Fish => {
+    Ok(match shell.syntax() {
+        Syntax::Fish => {
             let q = fish_quote(&exe);
             format!(
                 "{BEGIN}\n{NOTE}\n\
@@ -194,7 +255,7 @@ pub fn block(shell: Shell, exe: &Path, config: &AgentConfig) -> String {
                  {END}\n"
             )
         }
-        Shell::Zsh | Shell::Bash => {
+        Syntax::Sh => {
             let q = sh_quote(&exe);
             format!(
                 "{BEGIN}\n{NOTE}\n\
@@ -208,7 +269,19 @@ pub fn block(shell: Shell, exe: &Path, config: &AgentConfig) -> String {
                  {END}\n"
             )
         }
-    }
+        Syntax::Csh => {
+            let q = csh_quote(&exe);
+            format!(
+                "{BEGIN}\n{NOTE}\n\
+                 if ( $?prompt && ! $?SSH_CONNECTION && ! $?TERMREVIVE_NO_AGENT ) then\n\
+                 \x20   if ( -x {q} ) then\n\
+                 \x20       {q} {args} >& /dev/null\n\
+                 \x20   endif\n\
+                 endif\n\
+                 {END}\n"
+            )
+        }
+    })
 }
 
 /// The byte range of the first block in `text`, its last newline included.
@@ -286,7 +359,7 @@ pub fn parse(shell: Shell, text: &str) -> Option<Hook> {
             .map(String::from),
     );
     Some(Hook {
-        exe: PathBuf::from(unquote(shell, exe)),
+        exe: PathBuf::from(unquote(shell.syntax(), exe)),
         config: launchd::parse_agent_args(&args)?,
     })
 }
@@ -434,16 +507,23 @@ mod tests {
             Shell::Bash
         );
         assert_eq!(Shell::from_path("-fish").unwrap(), Shell::Fish);
-        let err = Shell::from_path("/bin/tcsh").unwrap_err().to_string();
+        assert_eq!(Shell::from_path("/bin/sh").unwrap(), Shell::Sh);
+        assert_eq!(Shell::from_path("/bin/dash").unwrap(), Shell::Sh);
+        assert_eq!(Shell::from_path("-ksh").unwrap(), Shell::Ksh);
+        assert_eq!(Shell::from_path("/bin/tcsh").unwrap(), Shell::Csh);
+        assert_eq!(Shell::from_path("/bin/csh").unwrap(), Shell::Csh);
+        let err = Shell::from_path("/opt/homebrew/bin/nu")
+            .unwrap_err()
+            .to_string();
         assert!(
-            err.contains("zsh, bash and fish") && err.contains("tcsh"),
+            err.contains("ksh, tcsh and csh, not `nu`") && err.contains("termrevive install"),
             "{err}"
         );
     }
 
     #[test]
     fn the_block_runs_the_agent_detached_and_quietly() {
-        let b = block(Shell::Zsh, Path::new(EXE), &config(true, Some(600), true));
+        let b = block(Shell::Zsh, Path::new(EXE), &config(true, Some(600), true)).unwrap();
         assert_eq!(
             b,
             "# >>> termrevive >>>\n\
@@ -457,14 +537,61 @@ mod tests {
              esac\n\
              # <<< termrevive <<<\n"
         );
-        let f = block(Shell::Fish, Path::new(EXE), &config(false, Some(60), false));
+        for sh in [Shell::Bash, Shell::Sh, Shell::Ksh] {
+            assert_eq!(
+                block(sh, Path::new(EXE), &config(true, Some(600), true)).unwrap(),
+                b,
+                "{sh:?}"
+            );
+        }
+        let f = block(Shell::Fish, Path::new(EXE), &config(false, Some(60), false)).unwrap();
         assert!(f.contains("if status is-interactive; and not set -q SSH_CONNECTION;"));
         assert!(f.contains("    '/opt/homebrew/bin/termrevive' agent --detach --save-every 60 >/dev/null 2>&1\nend\n"));
+        let c = block(Shell::Csh, Path::new(EXE), &config(true, Some(600), true)).unwrap();
+        assert_eq!(
+            c,
+            "# >>> termrevive >>>\n\
+             # Starts the termrevive agent when a terminal opens; `termrevive uninstall` removes this block.\n\
+             if ( $?prompt && ! $?SSH_CONNECTION && ! $?TERMREVIVE_NO_AGENT ) then\n    \
+             if ( -x '/opt/homebrew/bin/termrevive' ) then\n        \
+             '/opt/homebrew/bin/termrevive' agent --detach --restore --save-every 600 --on-pressure >& /dev/null\n    \
+             endif\n\
+             endif\n\
+             # <<< termrevive <<<\n"
+        );
+    }
+
+    #[test]
+    fn csh_quotes_history_marks() {
+        assert_eq!(csh_quote("/a b/it's"), r"'/a b/it'\''s'");
+        assert_eq!(csh_quote("/x!/y"), r"'/x\!/y'");
+        assert_eq!(csh_quote(r"/a\!b"), r"'/a\\!b'");
+    }
+
+    #[test]
+    fn a_path_with_a_line_break_is_refused() {
+        for shell in [Shell::Zsh, Shell::Fish, Shell::Csh] {
+            let err = block(
+                shell,
+                Path::new("/a\nb/termrevive"),
+                &config(true, None, false),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("line break"), "{err}");
+        }
     }
 
     #[test]
     fn the_block_reads_back_what_it_runs() {
-        for shell in [Shell::Zsh, Shell::Bash, Shell::Fish] {
+        for shell in [
+            Shell::Zsh,
+            Shell::Bash,
+            Shell::Fish,
+            Shell::Sh,
+            Shell::Ksh,
+            Shell::Csh,
+        ] {
             for c in [
                 config(true, Some(600), true),
                 config(false, Some(45), false),
@@ -474,9 +601,11 @@ mod tests {
                     EXE,
                     "/Users/me/my tools/it's/termrevive",
                     r"/a\b/termrevive",
+                    "/wow!/x!!y/termrevive",
+                    r"/a\!b/termrevive",
                 ] {
-                    let text =
-                        with_block("export A=1\n", &block(shell, Path::new(exe), &c)).unwrap();
+                    let b = block(shell, Path::new(exe), &c).unwrap();
+                    let text = with_block("export A=1\n", &b).unwrap();
                     assert_eq!(
                         parse(shell, &text),
                         Some(Hook {
@@ -495,7 +624,9 @@ mod tests {
     #[test]
     fn shells_run_the_block_only_when_interactive_and_local() {
         let (_, root) = dirs("run");
-        let fake = root.join("fake termrevive");
+        // A path each shell must quote: a space, a quote, csh's history mark.
+        let fake = root.join("it's here!/fake termrevive");
+        fs::create_dir_all(fake.parent().unwrap()).unwrap();
         let marker = root.join("ran");
         fs::write(
             &fake,
@@ -506,64 +637,94 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
-        let b = block(Shell::Zsh, &fake, &config(true, Some(600), true));
         let rc = root.join("rc");
-        fs::write(&rc, format!("set -eu\n{b}")).unwrap();
-        for sh in ["/bin/zsh", "/bin/bash", "/bin/sh"] {
-            let run = |interactive: bool, env: &[(&str, &str)]| {
-                let _ = fs::remove_file(&marker);
-                let mut cmd = std::process::Command::new(sh);
+        let shells = [
+            ("/bin/zsh", Shell::Zsh),
+            ("/bin/bash", Shell::Bash),
+            ("/bin/sh", Shell::Sh),
+            ("/bin/dash", Shell::Sh),
+            ("/bin/ksh", Shell::Ksh),
+            ("/bin/tcsh", Shell::Csh),
+            ("/bin/csh", Shell::Csh),
+        ];
+        // The shell, reading `rc` as it reads its startup file; stdout, and
+        // what the fake binary was run with.
+        let run = |sh: &str, shell: Shell, interactive: bool, env: &[(&str, &str)]| {
+            let _ = fs::remove_file(&marker);
+            let mut cmd = std::process::Command::new(sh);
+            cmd.stdin(std::process::Stdio::null());
+            let rc = rc.display();
+            if shell == Shell::Csh {
+                // `-e`: exit on any failing command. tcsh sets `$prompt`
+                // when it reads commands from its input, not with `-c`.
+                cmd.args(["-f", "-e"]);
+                if interactive {
+                    cmd.stdin(std::process::Stdio::piped());
+                } else {
+                    cmd.arg("-c").arg(format!("source '{rc}'; echo done"));
+                }
+            } else {
                 if interactive {
                     cmd.arg("-i");
                 }
-                cmd.arg("-c")
-                    .arg(format!(". '{}'; echo done", rc.display()))
-                    .env_remove("SSH_CONNECTION")
-                    .env_remove("TERMREVIVE_NO_AGENT")
-                    .env("HOME", &root)
-                    .env("ZDOTDIR", &root)
-                    .envs(env.iter().copied());
-                let out = cmd.output().unwrap();
-                assert_eq!(
-                    String::from_utf8_lossy(&out.stdout),
-                    "done\n",
-                    "{sh}: prints nothing"
-                );
-                fs::read_to_string(&marker).ok()
+                cmd.arg("-c").arg(format!(". '{rc}'; echo done"));
+            }
+            cmd.env_remove("SSH_CONNECTION")
+                .env_remove("TERMREVIVE_NO_AGENT")
+                .env("HOME", &root)
+                .env("ZDOTDIR", &root)
+                .envs(env.iter().copied())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            if let Some(mut input) = child.stdin.take() {
+                writeln!(input, "source '{rc}'\necho done").unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            (
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                fs::read_to_string(&marker).ok(),
+            )
+        };
+        for (sh, shell) in shells {
+            let b = block(shell, &fake, &config(true, Some(600), true)).unwrap();
+            let strict = if shell == Shell::Csh { "" } else { "set -eu\n" };
+            fs::write(&rc, format!("{strict}{b}")).unwrap();
+            let check = |interactive: bool, env: &[(&str, &str)], ran: bool, what: &str| {
+                let (out, args) = run(sh, shell, interactive, env);
+                assert_eq!(out, "done\n", "{sh}, {what}: prints nothing");
+                let want =
+                    ran.then_some("agent --detach --restore --save-every 600 --on-pressure\n");
+                assert_eq!(args.as_deref(), want, "{sh}, {what}");
             };
-            assert_eq!(
-                run(true, &[]).as_deref(),
-                Some("agent --detach --restore --save-every 600 --on-pressure\n"),
-                "{sh}"
+            check(true, &[], true, "interactive");
+            check(false, &[], false, "not interactive");
+            check(
+                true,
+                &[("SSH_CONNECTION", "1.2.3.4 5 6.7.8.9 22")],
+                false,
+                "ssh",
             );
-            assert_eq!(run(false, &[]), None, "{sh}: not interactive");
-            assert_eq!(
-                run(true, &[("SSH_CONNECTION", "1.2.3.4 5 6.7.8.9 22")]),
-                None,
-                "{sh}: ssh"
-            );
-            assert_eq!(
-                run(true, &[("TERMREVIVE_NO_AGENT", "1")]),
-                None,
-                "{sh}: opted out"
-            );
+            check(true, &[("TERMREVIVE_NO_AGENT", "1")], false, "opted out");
         }
         // The binary gone: nothing, and the shell goes on.
         fs::remove_file(&fake).unwrap();
-        let out = std::process::Command::new("/bin/zsh")
-            .args(["-i", "-c", &format!(". '{}'; echo done", rc.display())])
-            .env("HOME", &root)
-            .env("ZDOTDIR", &root)
-            .output()
-            .unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
+        for (sh, shell) in shells {
+            let b = block(shell, &fake, &config(true, Some(600), true)).unwrap();
+            fs::write(&rc, b).unwrap();
+            assert_eq!(
+                run(sh, shell, true, &[]),
+                ("done\n".to_string(), None),
+                "{sh}"
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn installing_again_replaces_the_block_in_place() {
-        let old = block(Shell::Zsh, Path::new(EXE), &config(true, Some(600), true));
-        let new = block(Shell::Zsh, Path::new(EXE), &config(false, Some(60), false));
+        let old = block(Shell::Zsh, Path::new(EXE), &config(true, Some(600), true)).unwrap();
+        let new = block(Shell::Zsh, Path::new(EXE), &config(false, Some(60), false)).unwrap();
         let user = "# my zshrc\nexport PATH=/x:$PATH\n";
 
         let once = with_block(user, &old).unwrap();
@@ -592,7 +753,7 @@ mod tests {
 
     #[test]
     fn removing_the_block_leaves_the_rest_as_it_was() {
-        let b = block(Shell::Bash, Path::new(EXE), &config(true, Some(600), true));
+        let b = block(Shell::Bash, Path::new(EXE), &config(true, Some(600), true)).unwrap();
         for user in ["", "# rc\nexport A=1\n", "a=1\n\n\n"] {
             let with = with_block(user, &b).unwrap();
             assert_eq!(without_block(&with).unwrap(), user, "{user:?}");
@@ -657,9 +818,60 @@ mod tests {
     }
 
     #[test]
+    fn sh_ksh_and_csh_get_the_files_they_read() {
+        let (d, root) = dirs("others");
+        let profile = root.join(".profile");
+        assert_eq!(rc_files(Shell::Sh, &d), std::slice::from_ref(&profile));
+        assert_eq!(
+            rc_files(Shell::Ksh, &d),
+            [profile.clone(), root.join(".kshrc")]
+        );
+        assert_eq!(rc_files(Shell::Csh, &d), [root.join(".cshrc")], "none yet");
+        fs::write(root.join(".tcshrc"), "set x\n").unwrap();
+        assert_eq!(rc_files(Shell::Csh, &d), [root.join(".tcshrc")]);
+
+        // Every file a shell may get is one `uninstall` looks in, and one
+        // another shell's install refreshes in the right language.
+        let all = candidates(&d);
+        for shell in [
+            Shell::Zsh,
+            Shell::Bash,
+            Shell::Fish,
+            Shell::Sh,
+            Shell::Ksh,
+            Shell::Csh,
+        ] {
+            for p in rc_files(shell, &d) {
+                assert!(
+                    all.iter()
+                        .any(|(s, c)| c == &p && s.syntax() == shell.syntax()),
+                    "{shell:?} {}",
+                    p.display()
+                );
+            }
+        }
+
+        // sh and bash share `.profile`: one block, the same for both.
+        let c = config(true, Some(600), true);
+        assert!(install(&profile, &block(Shell::Sh, Path::new(EXE), &c).unwrap()).unwrap());
+        assert_eq!(
+            rc_files(Shell::Bash, &d),
+            [root.join(".bashrc"), profile.clone()]
+        );
+        assert!(
+            !install(&profile, &block(Shell::Bash, Path::new(EXE), &c).unwrap()).unwrap(),
+            "bash's block is sh's"
+        );
+        let found = installed(&d);
+        assert_eq!(found.len(), 1);
+        assert_eq!((&found[0].1, &found[0].2.config), (&profile, &c));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn files_are_written_through_links_keeping_their_mode() {
         let (d, root) = dirs("files");
-        let b = block(Shell::Zsh, Path::new(EXE), &config(true, Some(600), true));
+        let b = block(Shell::Zsh, Path::new(EXE), &config(true, Some(600), true)).unwrap();
 
         // A dotfile kept elsewhere, linked from the home directory.
         let real = root.join("dotfiles/zshrc");
@@ -701,7 +913,7 @@ mod tests {
         assert!(
             install(
                 &fish,
-                &block(Shell::Fish, Path::new(EXE), &config(false, Some(60), false))
+                &block(Shell::Fish, Path::new(EXE), &config(false, Some(60), false)).unwrap()
             )
             .unwrap()
         );

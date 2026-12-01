@@ -118,11 +118,21 @@ shows a notification; everything goes to its log.
   changes — not on every save (agents of termrevive ≤ 1.2 were relaunched
   every 2 minutes and could trigger it each time; `install` replaces them).
 - **Shell hook**: a block between `# >>> termrevive >>>` and
-  `# <<< termrevive <<<` in `${ZDOTDIR:-$HOME}/.zshrc`, `~/.bashrc` (and
-  `~/.bash_profile`, which macOS terminals read, unless it sources `.bashrc`)
-  or `~/.config/fish/conf.d/termrevive.fish`, picked from `$SHELL`; a
-  symlinked startup file is edited where it points. Each new interactive
-  shell runs `termrevive agent --detach`, which returns at once: it starts
+  `# <<< termrevive <<<` in the startup file of the shell `$SHELL` names (a
+  symlinked file is edited where it points):
+
+  | Shell | File |
+  | --- | --- |
+  | zsh | `${ZDOTDIR:-$HOME}/.zshrc` |
+  | bash | `~/.bashrc`, and `~/.bash_profile` (or `.bash_login`, or `.profile`: the one bash reads), which macOS terminals read, unless it sources `.bashrc` |
+  | fish | `~/.config/fish/conf.d/termrevive.fish` |
+  | sh, dash | `~/.profile`, read by login shells (what terminals start); a non-login `sh -i` reads only `$ENV` and runs no hook |
+  | ksh | `~/.profile` and `~/.kshrc` (ksh93's `$ENV` by default); a login ksh runs it twice, the second run finding the agent started |
+  | tcsh, csh | `~/.tcshrc`, else `~/.cshrc` (on macOS, csh is tcsh and reads the same files) |
+
+  Other shells (nushell, elvish, xonsh…) are refused: use `termrevive
+  install`. Each new interactive shell (for csh, one with `$prompt` set)
+  runs `termrevive agent --detach`, which returns at once: it starts
   the agent in the background (in a session of its own, so closing the
   window does not stop it) unless one already runs. It costs one short
   process per shell, prints nothing, and does nothing over ssh
