@@ -100,40 +100,74 @@ fn remote(kitten: &Path, socket: &str, args: &[&str], stdin: Option<&str>) -> Re
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Every running kitty instance that answers on one of the unix sockets it
-/// listens on, as (socket, `ls` output).
-fn connect_all(procs: &[Proc]) -> Vec<(String, String)> {
+/// The running kitty instances: a kitty forked by another (its prewarm
+/// helper) is part of that instance.
+fn instances(procs: &[Proc]) -> Vec<i32> {
+    let kitties = procs::find_by_exe(procs, EXE_SUFFIX);
+    kitties
+        .iter()
+        .filter(|p| !kitties.iter().any(|q| q.pid == p.ppid))
+        .map(|p| p.pid)
+        .collect()
+}
+
+/// The running kitty instances, as (socket, `ls` output) for those that
+/// answer on one of the unix sockets they listen on, and the pids of those
+/// that do not.
+fn connect_all(procs: &[Proc]) -> (Vec<(String, String)>, Vec<i32>) {
     let kitten = kitten(procs);
-    let mut found = Vec::new();
-    for pid in procs::pids_by_exe(procs, EXE_SUFFIX) {
-        let Ok(out) = exec::output(
+    let mut answering = Vec::new();
+    let mut silent = Vec::new();
+    for pid in instances(procs) {
+        let found = exec::output(
             Command::new("/usr/sbin/lsof").args(["-a", "-p", &pid.to_string(), "-U", "-Fn"]),
             None,
             exec::QUICK,
-        ) else {
-            continue;
-        };
-        let answering = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|l| l.strip_prefix('n'))
-            .filter(|p| p.starts_with('/'))
-            .find_map(|path| {
-                let socket = format!("unix:{path}");
-                remote(&kitten, &socket, &["ls"], None)
-                    .ok()
-                    .map(|ls| (socket, ls))
-            });
-        found.extend(answering);
+        )
+        .ok()
+        .and_then(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| l.strip_prefix('n'))
+                .filter(|p| p.starts_with('/'))
+                .find_map(|path| {
+                    let socket = format!("unix:{path}");
+                    remote(&kitten, &socket, &["ls"], None)
+                        .ok()
+                        .map(|ls| (socket, ls))
+                })
+        });
+        match found {
+            Some(f) => answering.push(f),
+            None => silent.push(pid),
+        }
     }
-    found
+    (answering, silent)
 }
+
+const UNREACHABLE: &str = "kitty runs but its remote control is unreachable: run \
+    `termrevive doctor --fix` (allow_remote_control + listen_on in kitty.conf), then restart kitty";
 
 /// The first instance that answers.
 fn connect(procs: &[Proc]) -> Result<(String, String)> {
-    connect_all(procs).into_iter().next().with_context(|| {
-        "kitty runs but its remote control is unreachable: run `termrevive doctor --fix` \
-         (allow_remote_control + listen_on in kitty.conf), then restart kitty"
-    })
+    connect_all(procs).0.into_iter().next().context(UNREACHABLE)
+}
+
+/// The layout of every instance. One that runs but does not answer fails the
+/// read rather than being left out: its windows are then kept from the
+/// previous snapshot, not dropped from this one.
+fn read_all(answering: Vec<(String, String)>, silent: &[i32], procs: &[Proc]) -> Result<RawLayout> {
+    if !silent.is_empty() {
+        let pids: Vec<String> = silent.iter().map(i32::to_string).collect();
+        bail!("{UNREACHABLE} (pid {})", pids.join(", "));
+    }
+    let mut layout = RawLayout {
+        windows: Vec::new(),
+    };
+    for (_, ls) in answering {
+        layout.windows.extend(parse_layout(&ls, procs)?.windows);
+    }
+    Ok(layout)
 }
 
 fn parse_layout(json: &str, procs: &[Proc]) -> Result<RawLayout> {
@@ -286,17 +320,8 @@ impl Backend for Kitty {
     }
 
     fn read_layout(&self, procs: &[Proc]) -> Result<RawLayout> {
-        let instances = connect_all(procs);
-        if instances.is_empty() {
-            connect(procs)?;
-        }
-        let mut layout = RawLayout {
-            windows: Vec::new(),
-        };
-        for (_, ls) in instances {
-            layout.windows.extend(parse_layout(&ls, procs)?.windows);
-        }
-        Ok(layout)
+        let (answering, silent) = connect_all(procs);
+        read_all(answering, &silent, procs)
     }
 
     fn ensure_running(&self) -> Result<()> {
@@ -454,6 +479,29 @@ mod tests {
         assert_eq!(tabs[1].terminals[0].tty.as_deref(), Some("ttys030"));
         assert_eq!(tabs[1].terminals[1].tty, None);
         assert_eq!(tabs[1].terminals[1].cwd, "/usr");
+    }
+
+    #[test]
+    fn an_instance_that_does_not_answer_fails_the_read() {
+        let kitty = |pid, ppid| Proc {
+            pid,
+            ppid,
+            pgid: pid,
+            tpgid: 0,
+            tty: "??".into(),
+            comm: format!("/Applications/{EXE_SUFFIX}"),
+        };
+        // 11 is 10's prewarm helper, not an instance of its own.
+        assert_eq!(
+            instances(&[kitty(10, 1), kitty(11, 10), kitty(20, 1)]),
+            [10, 20]
+        );
+
+        let answering = vec![("unix:/s".to_string(), LS.to_string())];
+        let l = read_all(answering.clone(), &[], &[]).unwrap();
+        assert_eq!(l.windows.len(), 1);
+        let e = read_all(answering, &[20], &[]).unwrap_err().to_string();
+        assert!(e.contains("unreachable") && e.contains("pid 20"), "{e}");
     }
 
     #[test]
