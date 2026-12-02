@@ -1953,4 +1953,14 @@ mod tests {
         notes.tick(); // a tick without it
         assert!(notes.fresh("warning: x"), "back after a pause");
     }
+
+    #[test]
+    fn the_skill_downloads_the_release_of_this_version() {
+        // scripts/set-version.sh keeps this line in step with Cargo.toml at every release.
+        let pinned: Vec<&str> = SKILL
+            .lines()
+            .filter(|l| l.starts_with("version="))
+            .collect();
+        assert_eq!(pinned, [format!("version={}", env!("CARGO_PKG_VERSION"))]);
+    }
 }

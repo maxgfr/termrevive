@@ -9,7 +9,22 @@ description: Save and restore terminal sessions across reboots with the termrevi
 
 ## Set up
 
-Run `termrevive --version`. `termrevive skill` prints this skill as shipped with the installed version; when it differs from what you are reading, follow the printed one. When the CLI is missing, install it with `brew install maxgfr/tap/termrevive`, or download the binary for the Mac from https://github.com/maxgfr/termrevive/releases and check it against `SHA256SUMS`.
+Run `command -v termrevive && termrevive --version`. `termrevive skill` prints this skill as shipped with the installed version; when it differs from what you are reading, follow the printed one.
+
+When the CLI is missing, never install it on your own: tell the user, show them these two options, and run one only after they explicitly say yes to it (or let them run it themselves).
+- Homebrew, from the author's own tap (third-party, not Homebrew core): `brew install maxgfr/tap/termrevive`.
+- The prebuilt binary of the release pinned below, checked against the release's `SHA256SUMS` and its build provenance before it is installed. Stop and tell the user if a check fails. Without the GitHub CLI (`gh`) the provenance check cannot run: say so and let the user decide.
+
+```sh
+version=1.7.0
+target=$([ "$(uname -m)" = arm64 ] && echo aarch64 || echo x86_64)-apple-darwin
+base=https://github.com/maxgfr/termrevive/releases/download/v$version
+cd "$(mktemp -d)" &&
+  curl -fsSLO "$base/termrevive-$target" && curl -fsSLO "$base/SHA256SUMS" &&
+  grep " termrevive-$target\$" SHA256SUMS | shasum -a 256 -c - &&
+  gh attestation verify "termrevive-$target" --repo maxgfr/termrevive &&
+  mkdir -p ~/.local/bin && install -m 755 "termrevive-$target" ~/.local/bin/termrevive   # or another directory on PATH
+```
 
 Run `termrevive doctor` and read every `[warn]`, per terminal:
 - Running but unreadable / automation refused: the user allows termrevive (or the terminal running it) to control that terminal in System Settings → Privacy & Security → Automation. You cannot do it for them.
