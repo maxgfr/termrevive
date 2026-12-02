@@ -16,7 +16,7 @@ When the CLI is missing, never install it on your own: tell the user, show them 
 - The prebuilt binary of the release pinned below, checked against the release's `SHA256SUMS` and its build provenance before it is installed. Stop and tell the user if a check fails. Without the GitHub CLI (`gh`) the provenance check cannot run: say so and let the user decide.
 
 ```sh
-version=1.7.0
+version=1.7.1
 target=$([ "$(uname -m)" = arm64 ] && echo aarch64 || echo x86_64)-apple-darwin
 base=https://github.com/maxgfr/termrevive/releases/download/v$version
 cd "$(mktemp -d)" &&
