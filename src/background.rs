@@ -130,7 +130,8 @@ pub fn stop(store: &Store) -> Result<Option<i32>> {
 /// the window that started it sends it no SIGHUP, and Ctrl-C there does not
 /// reach it. Its input is /dev/null, its output goes to the agent's log, and
 /// it runs from `/`, holding no directory busy.
-pub fn spawn(store: &Store, exe: &Path, args: &[String]) -> Result<u32> {
+/// `hook_shell`: the shell whose hook starts it (see [`hook_shell`]).
+fn spawn(store: &Store, exe: &Path, args: &[String], hook_shell: Option<i32>) -> Result<u32> {
     let log = store.log_path();
     let dir = log.parent().context("no log directory")?;
     std::fs::DirBuilder::new()
@@ -150,6 +151,10 @@ pub fn spawn(store: &Store, exe: &Path, args: &[String]) -> Result<u32> {
         .stdout(out.try_clone()?)
         .stderr(out)
         .current_dir("/");
+    match hook_shell {
+        Some(pid) => cmd.env(HOOK_SHELL, pid.to_string()),
+        None => cmd.env_remove(HOOK_SHELL),
+    };
     // SAFETY: setsid is async-signal-safe, as a pre_exec closure must be.
     unsafe {
         cmd.pre_exec(|| {
@@ -174,7 +179,17 @@ pub fn detach(store: &Store, args: &[String]) -> Result<()> {
         return Ok(());
     }
     let exe = std::env::current_exe()?;
-    spawn(store, &exe, args).map(drop)
+    // SAFETY: getppid has no preconditions.
+    let shell = unsafe { libc::getppid() };
+    spawn(store, &exe, args, Some(shell)).map(drop)
+}
+
+/// Tells an agent the pid of the shell whose hook started it.
+const HOOK_SHELL: &str = "TERMREVIVE_HOOK_SHELL";
+
+/// The shell whose hook started this agent, if one did.
+pub fn hook_shell() -> Option<i32> {
+    std::env::var(HOOK_SHELL).ok()?.parse().ok()
 }
 
 /// The stamp of the binary running this process (see `launchd::binary_stamp`).
@@ -268,7 +283,7 @@ pub fn install_shell(config: &AgentConfig, store: &Store) -> Result<ShellInstall
         });
     }
     let stopped = stop(store)?;
-    let started = Some(spawn(store, &exe, &args)?);
+    let started = Some(spawn(store, &exe, &args, None)?);
     Ok(ShellInstalled {
         files,
         removed,

@@ -141,7 +141,7 @@ shows a notification; everything goes to its log.
   is gone. Any interactive shell counts, an editor's terminal included. After
   a reboot, the restore runs when you open your first terminal, and closes
   that terminal's blank window like the default window of a terminal it
-  launches. `install --shell` (re)starts the agent at once.
+  launches (see *Auto-restore* below). `install --shell` (re)starts the agent at once.
 - `uninstall` leaves the terminal settings a restore needs (`doctor --fix`, the
   table at the top) as they are, and names them: without restores, remove them
   to let a terminal reopen its own windows again.
@@ -168,8 +168,11 @@ shows a notification; everything goes to its log.
 - Auto-restore runs at login (shell hook: with the first terminal), only from
   a snapshot of a previous boot, once per boot (not tried again if it fails or
   the agent is killed during it: `termrevive restore` retries it). It starts
-  each terminal if needed and closes its blank startup window. Installing it
-  also applies `doctor --fix`.
+  each terminal if needed and closes its blank startup window, when it is
+  certain that nobody used it: the terminal's only window, with a single pane
+  whose shell runs nothing and showed nothing past its first prompt (within
+  two seconds of its start, or of the hook's). In doubt the window stays.
+  Installing it also applies `doctor --fix`.
 - Log: `~/.local/state/termrevive/logs/agent.log`. A skip or a warning is
   logged when it appears, not again while it repeats; past 1 MB the log moves
   to `agent.log.1`. A terminal that stops answering is given up after a minute

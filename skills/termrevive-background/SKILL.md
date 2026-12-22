@@ -23,7 +23,7 @@ Run `termrevive status`. It prints:
 | | LaunchAgent (`termrevive install`) | Shell hook (`termrevive install --shell`) |
 | --- | --- | --- |
 | Starts | at login, before any terminal | when the first terminal (any interactive shell) opens |
-| Restores | at login | when that first terminal opens after a reboot; its blank window is closed like a fresh terminal's |
+| Restores | at login | when that first terminal opens after a reboot; its blank window is closed like a fresh terminal's, unless it may be in use |
 | macOS notice | "background item added", once per install or binary change | none |
 | Lives in | `~/Library/LaunchAgents/com.termrevive.agent.plist` | a marked block in the startup file of `$SHELL` (table below) |
 | Environment | variables that move termrevive's or an agent's files are copied into the plist at install | inherits the shell's |

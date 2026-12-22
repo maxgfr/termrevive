@@ -99,8 +99,9 @@ pub trait Backend {
     fn read_layout(&self, procs: &[Proc]) -> Result<RawLayout>;
     /// Starts the emulator if needed and waits until it accepts commands.
     fn ensure_running(&self) -> Result<()>;
-    /// Ids of the current windows that hold a single pane (a fresh app's
-    /// default window, closed after an unattended restore).
+    /// Ids of the current windows that hold a single pane: all of them, also
+    /// those in use. A restore closes one only when it is the app's own
+    /// startup window, still unused.
     fn blank_windows(&self) -> Result<Vec<String>>;
     fn close_windows(&self, ids: &[String]) -> Result<()>;
     /// What `restore_window` would run, for `--dry-run`.

@@ -995,6 +995,8 @@ fn restore(args: &RestoreArgs, store: &Store) -> Result<()> {
         &groups,
         &Replay {
             procs: &procs,
+            table: &procs::process_table,
+            quiet: &quiet_since_it_opened,
             snap: &snap,
             boot: &boot,
             force: args.force,
@@ -1009,6 +1011,10 @@ fn restore(args: &RestoreArgs, store: &Store) -> Result<()> {
 /// What a restore runs with.
 struct Replay<'a> {
     procs: &'a [procs::Proc],
+    /// The process table at the time it is called.
+    table: &'a dyn Fn() -> Result<Vec<procs::Proc>>,
+    /// Whether nothing was typed in that window since it opened.
+    quiet: &'a dyn Fn(&StartupWindow) -> bool,
     snap: &'a Snapshot,
     boot: &'a Boot,
     force: bool,
@@ -1031,14 +1037,82 @@ fn running_for(pids: &[i32]) -> Option<Duration> {
     Some(Duration::from_secs(now.saturating_sub(start).max(0) as u64))
 }
 
-/// Whether a restore closes the terminal's single-pane windows once its own
-/// are open: those of a terminal it launched itself (its default window),
-/// and, unattended, those of a terminal that opened moments ago
+/// Whether a restore may close the terminal's startup window once its own
+/// are open: that of a terminal it launched itself (its default window),
+/// and, unattended, that of a terminal that opened moments ago
 /// (`running_for`) — the shell hook's case, where the user's first terminal
 /// after a reboot started the agent from its blank window. That window's
 /// shell goes with it; the agent, in a session of its own, does not.
-fn closes_startup_windows(was_running: bool, auto: bool, running_for: Option<Duration>) -> bool {
+fn closes_startup_window(was_running: bool, auto: bool, running_for: Option<Duration>) -> bool {
     !was_running || (auto && running_for.is_some_and(|d| d < JUST_OPENED))
+}
+
+/// The window a terminal opened by itself when it started.
+#[derive(Debug, PartialEq)]
+struct StartupWindow {
+    id: String,
+    tty: String,
+    shell: i32,
+}
+
+/// The startup window of `b`: its only window, with a single pane. Among
+/// several, nothing tells which one the terminal opened by itself.
+fn startup_window(b: &dyn Backend, procs: &[procs::Proc]) -> Option<StartupWindow> {
+    let layout = b.read_layout(procs).ok()?;
+    let [window] = &layout.windows[..] else {
+        return None;
+    };
+    let [tab] = &window.tabs[..] else {
+        return None;
+    };
+    let [pane] = &tab.terminals[..] else {
+        return None;
+    };
+    let session = match pane.tty.as_deref().and_then(backend::short_tty) {
+        Some(tty) => procs::session_on_tty(procs, &tty)?,
+        // The terminal reports no tty: its only shell is that pane's.
+        None => {
+            let mut sessions = procs::tty_sessions(procs, &b.host_pids(procs));
+            sessions.pop().filter(|_| sessions.is_empty())?
+        }
+    };
+    let mut ids = b.blank_windows().ok()?;
+    let id = ids.pop().filter(|_| ids.is_empty())?;
+    Some(StartupWindow {
+        id,
+        tty: session.tty,
+        shell: session.shell_pid,
+    })
+}
+
+/// Whether the shell of `w` waits at its prompt with no job at all, not even
+/// in the background.
+fn idle(w: &StartupWindow, procs: &[procs::Proc]) -> bool {
+    procs::session_on_tty(procs, &w.tty).is_some_and(|s| s.shell_pid == w.shell && s.fg.is_none())
+        && !procs.iter().any(|p| {
+            p.ppid == w.shell
+                || (p.tty == w.tty && p.pid != w.shell && procs::basename(&p.comm) != "login")
+        })
+}
+
+/// How long after its shell started a window may still show its first prompt.
+const FIRST_PROMPT: Duration = Duration::from_secs(2);
+
+/// Whether nothing happened in `w` past its first prompt. A terminal device
+/// dates its last input or output; the prompt comes when the shell has read
+/// its startup files, which takes a while after a reboot: when the hook at
+/// the end of them started this agent, that is when the count starts.
+fn quiet_since_it_opened(w: &StartupWindow) -> bool {
+    let from = if background::hook_shell() == Some(w.shell) {
+        std::process::id() as i32
+    } else {
+        w.shell
+    };
+    let last = std::fs::metadata(format!("/dev/{}", w.tty)).and_then(|m| m.accessed());
+    match (last, procs::started_at(from)) {
+        (Ok(last), Some(start)) => last <= start + FIRST_PROMPT,
+        _ => false,
+    }
 }
 
 /// Rebuilds the windows of `groups` (each terminal with its plans), once
@@ -1089,14 +1163,16 @@ fn replay(
             } else {
                 Some(Duration::ZERO)
             };
-            let blank = if !closes_startup_windows(was_running, r.auto, started) {
-                Vec::new()
+            let startup = if !closes_startup_window(was_running, r.auto, started) {
+                None
             } else {
                 if !was_running {
                     // Give the freshly launched app a moment to open its default window.
                     std::thread::sleep(Duration::from_secs(1));
                 }
-                b.blank_windows().unwrap_or_default()
+                (r.table)()
+                    .ok()
+                    .and_then(|p| startup_window(b.as_ref(), &p))
             };
             for (i, p) in plans.iter().enumerate() {
                 if i > 0 {
@@ -1112,7 +1188,23 @@ fn replay(
                     p.tabs.len()
                 ));
             }
-            b.close_windows(&blank)
+            // Looked at again now: only a window still unused goes, and in
+            // doubt it stays.
+            let unused = |w: &StartupWindow| {
+                (r.table)().is_ok_and(|p| idle(w, &p))
+                    && b.blank_windows().is_ok_and(|ids| ids.contains(&w.id))
+                    && (r.quiet)(w)
+            };
+            let mut closing = Vec::new();
+            match startup {
+                Some(w) if unused(&w) => closing.push(w.id),
+                Some(_) => say(format!(
+                    "{}: its first window stays open: it may be in use",
+                    b.display_name()
+                )),
+                None => {}
+            }
+            b.close_windows(&closing)
         })();
         if let Err(e) = result {
             say(format!("{}: {e:#}", b.display_name()));
@@ -1544,6 +1636,8 @@ mod tests {
         fails: bool,
         /// The emulator process, when it runs.
         host: i32,
+        /// Whether it reports the tty of a pane.
+        tells_tty: bool,
         calls: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     }
 
@@ -1560,28 +1654,32 @@ mod tests {
         fn installed(&self) -> bool {
             true
         }
-        fn host_pids(&self, _: &[procs::Proc]) -> Vec<i32> {
-            if self.running {
+        fn host_pids(&self, procs: &[procs::Proc]) -> Vec<i32> {
+            if self.running || procs.iter().any(|p| p.pid == self.host) {
                 vec![self.host]
             } else {
                 Vec::new()
             }
         }
         fn read_layout(&self, _: &[procs::Proc]) -> Result<backend::RawLayout> {
-            let terminal = backend::RawTerminal {
-                id: String::new(),
-                title: String::new(),
-                cwd: String::new(),
-                tty: None,
-            };
-            Ok(backend::RawLayout {
-                windows: vec![backend::RawWindow {
-                    tabs: vec![backend::RawTab {
+            if self.name == "unreadable" {
+                bail!("did not answer");
+            }
+            // One pane per window; the shells of `SHELLS` in turn.
+            let window = |i: usize| backend::RawWindow {
+                tabs: vec![backend::RawTab {
+                    title: String::new(),
+                    selected: true,
+                    terminals: vec![backend::RawTerminal {
+                        id: String::new(),
                         title: String::new(),
-                        selected: true,
-                        terminals: vec![terminal; self.open],
+                        cwd: String::new(),
+                        tty: self.tells_tty.then(|| format!("/dev/ttys00{i}")),
                     }],
                 }],
+            };
+            Ok(backend::RawLayout {
+                windows: (0..self.open).map(window).collect(),
             })
         }
         fn ensure_running(&self) -> Result<()> {
@@ -1591,7 +1689,9 @@ mod tests {
             Ok(())
         }
         fn blank_windows(&self) -> Result<Vec<String>> {
-            Ok(vec!["blank".into()])
+            Ok((0..self.open)
+                .map(|i| ["blank", "blank 2", "blank 3"][i].into())
+                .collect())
         }
         fn close_windows(&self, ids: &[String]) -> Result<()> {
             self.calls
@@ -1647,6 +1747,7 @@ mod tests {
             open,
             fails,
             host: 1,
+            tells_tty: true,
             calls: calls.clone(),
         })
     }
@@ -1664,15 +1765,34 @@ mod tests {
         }]
     }
 
+    /// Terminal 7 with an idle shell on `ttys000`.
+    const SHELLS: &str = "\
+        7 1 7 0 ?? /Applications/T.app/T\n\
+        20 7 20 0 ?? /usr/bin/login\n\
+        21 20 21 21 ttys000 -/bin/zsh\n";
+
     fn replay_with(
         groups: &[(Box<dyn Backend>, Vec<WindowPlan>)],
         snap: &Snapshot,
         store: &Store,
+        modes: (bool, bool),
+    ) -> Result<()> {
+        replay_among(groups, snap, store, modes, (SHELLS, true))
+    }
+
+    /// With the process table `ps`, and the startup window `quiet` or not.
+    fn replay_among(
+        groups: &[(Box<dyn Backend>, Vec<WindowPlan>)],
+        snap: &Snapshot,
+        store: &Store,
         (force, auto): (bool, bool),
+        (ps, quiet): (&str, bool),
     ) -> Result<()> {
         let boot = boot(2, "B");
         let r = Replay {
             procs: &[],
+            table: &|| Ok(procs::parse_ps(ps)),
+            quiet: &|_| quiet,
             snap,
             boot: &boot,
             force,
@@ -1964,7 +2084,7 @@ mod tests {
         let mut w = win("a", "/");
         w[0].backend = "cold".into();
         let s = snap(&boot(1, "A"), w);
-        let groups = vec![(fake("cold", false, 0, false, &calls), one_window())];
+        let groups = vec![(fake("cold", false, 1, false, &calls), one_window())];
         replay_with(&groups, &s, &store, (false, false)).unwrap();
         assert_eq!(
             calls.borrow().last().map(String::as_str),
@@ -1975,22 +2095,116 @@ mod tests {
     }
 
     #[test]
+    fn a_startup_window_that_may_be_in_use_stays_open() {
+        let mut w = win("a", "/");
+        w[0].backend = "cold".into();
+        let s = snap(&boot(1, "A"), w);
+        let closed = |open: usize, tells_tty: bool, ps: &str, quiet: bool| {
+            let store = store::scratch("replay-in-use");
+            let calls = Calls::default();
+            let cold = Box::new(Fake {
+                name: "cold",
+                running: false,
+                open,
+                fails: false,
+                host: 7,
+                tells_tty,
+                calls: calls.clone(),
+            });
+            let groups: Vec<(Box<dyn Backend>, _)> = vec![(cold, one_window())];
+            replay_among(&groups, &s, &store, (false, true), (ps, quiet)).unwrap();
+            let last = calls.borrow().last().cloned().unwrap();
+            last.strip_prefix("cold: close ").unwrap().to_string()
+        };
+        assert_eq!(closed(1, true, SHELLS, true), "blank");
+        // Two windows: which one the terminal opened is unknown.
+        assert_eq!(closed(2, true, SHELLS, true), "");
+        // A job in the foreground, in the background, or run as root.
+        for job in [
+            "30 21 30 30 ttys000 /usr/bin/make",
+            "30 21 30 21 ttys000 /usr/bin/make",
+            "30 21 30 21 ?? /usr/bin/sudo",
+            "30 1 30 21 ttys000 /usr/bin/make",
+        ] {
+            let mut ps = SHELLS.to_string();
+            if job.starts_with("30 21 30 30") {
+                ps = ps.replace("21 20 21 21", "21 20 21 30");
+            }
+            assert_eq!(closed(1, true, &format!("{ps}{job}\n"), true), "", "{job}");
+        }
+        // Something was typed, or no shell is found on its tty.
+        assert_eq!(closed(1, true, SHELLS, false), "");
+        assert_eq!(closed(1, true, "", true), "");
+        // A terminal that reports no tty: only when it has a single shell.
+        assert_eq!(closed(1, false, SHELLS, true), "blank");
+        let two = format!("{SHELLS}31 7 31 31 ttys001 -/bin/zsh\n");
+        assert_eq!(closed(1, false, &two, true), "");
+    }
+
+    /// On a real terminal device: its first prompt is not use, a key is.
+    #[test]
+    fn typing_in_a_window_makes_it_used() {
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+        let (mut master, mut slave) = (0, 0);
+        let mut name = [0 as libc::c_char; 128];
+        // SAFETY: the descriptors and the name are written into valid
+        // buffers; the other two arguments may be null.
+        let (mut master, slave, name) = unsafe {
+            let null = std::ptr::null_mut();
+            let rc = libc::openpty(
+                &mut master,
+                &mut slave,
+                name.as_mut_ptr(),
+                null,
+                null.cast(),
+            );
+            assert_eq!(rc, 0);
+            (
+                std::fs::File::from_raw_fd(master),
+                std::fs::File::from_raw_fd(slave),
+                std::ffi::CStr::from_ptr(name.as_ptr()),
+            )
+        };
+        let mut shell = std::process::Command::new("/bin/sh")
+            .args(["-c", "echo '$ '; exec cat"])
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave)
+            .spawn()
+            .unwrap();
+        let w = StartupWindow {
+            id: "1".into(),
+            tty: backend::short_tty(name.to_str().unwrap()).unwrap(),
+            shell: shell.id() as i32,
+        };
+        std::thread::sleep(FIRST_PROMPT + Duration::from_millis(500));
+        let before = quiet_since_it_opened(&w);
+        master.write_all(b"ls\n").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let after = quiet_since_it_opened(&w);
+        let _ = shell.kill();
+        let _ = shell.wait();
+        assert_eq!((before, after), (true, false));
+        assert!(!quiet_since_it_opened(&w), "its shell is gone");
+    }
+
+    #[test]
     fn only_a_terminal_launched_or_just_opened_loses_its_single_pane_windows() {
         let secs = |s| Some(Duration::from_secs(s));
         assert!(
-            closes_startup_windows(false, false, secs(0)),
+            closes_startup_window(false, false, secs(0)),
             "launched by it"
         );
         assert!(
-            closes_startup_windows(true, true, secs(2)),
+            closes_startup_window(true, true, secs(2)),
             "the hook's terminal"
         );
         assert!(
-            !closes_startup_windows(true, true, secs(600)),
+            !closes_startup_window(true, true, secs(600)),
             "open for long"
         );
-        assert!(!closes_startup_windows(true, true, None), "age unknown");
-        assert!(!closes_startup_windows(true, false, secs(2)), "by hand");
+        assert!(!closes_startup_window(true, true, None), "age unknown");
+        assert!(!closes_startup_window(true, false, secs(2)), "by hand");
     }
 
     /// The shell hook after a reboot: the user opens a terminal, whose first
@@ -2017,6 +2231,7 @@ mod tests {
             open: 1,
             fails: false,
             host: emulator.id() as i32,
+            tells_tty: true,
             calls: calls.clone(),
         });
         let groups: Vec<(Box<dyn Backend>, _)> = vec![(warm, one_window())];
@@ -2051,6 +2266,7 @@ mod tests {
             open: 1,
             fails: false,
             host: std::process::id() as i32,
+            tells_tty: true,
             calls: calls_by_hand.clone(),
         });
         let groups: Vec<(Box<dyn Backend>, _)> = vec![(by_hand, one_window())];

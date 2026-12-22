@@ -4,6 +4,7 @@
 
 use anyhow::{Result, bail};
 use std::collections::HashMap;
+use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Proc {
@@ -317,6 +318,15 @@ pub fn start_time(pid: i32) -> Option<i64> {
     // SAFETY: proc_bsdinfo is what PROC_PIDTBSDINFO fills.
     let info: libc::proc_bsdinfo = unsafe { pidinfo(pid, libc::PROC_PIDTBSDINFO) }?;
     Some(info.pbi_start_tvsec as i64)
+}
+
+/// When `pid` started, to the microsecond.
+pub fn started_at(pid: i32) -> Option<SystemTime> {
+    // SAFETY: proc_bsdinfo is what PROC_PIDTBSDINFO fills.
+    let info: libc::proc_bsdinfo = unsafe { pidinfo(pid, libc::PROC_PIDTBSDINFO) }?;
+    let since =
+        Duration::from_secs(info.pbi_start_tvsec) + Duration::from_micros(info.pbi_start_tvusec);
+    Some(SystemTime::UNIX_EPOCH + since)
 }
 
 /// Seconds since the epoch at which the machine booted.
