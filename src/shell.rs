@@ -232,8 +232,8 @@ fn hook_args(config: &AgentConfig) -> String {
 /// The block for `shell`, running `exe`. It costs one short process at each
 /// shell start (the agent's lock answers at once), never prints anything and
 /// never fails the shell: not interactive, over ssh (no GUI session whose
-/// terminals it could drive), with `TERMREVIVE_NO_AGENT` set, or with the
-/// binary gone, it does nothing. One sh block serves every shell that may
+/// terminals it could drive), with `TERMREVIVE_NO_AGENT` set, even empty, or
+/// with the binary gone, it does nothing. One sh block serves every shell that may
 /// read the file (`.profile`: bash, sh, dash, ksh). csh has no `$-`: its
 /// test is `$?prompt`, which tcsh sets when it reads commands from its input
 /// (a terminal), not for `-c` or a script. A path with a line break is
@@ -261,7 +261,7 @@ pub fn block(shell: Shell, exe: &Path, config: &AgentConfig) -> Result<String> {
                 "{BEGIN}\n{NOTE}\n\
                  case $- in\n\
                  *i*)\n\
-                 \x20   if [ -z \"${{SSH_CONNECTION-}}\" ] && [ -z \"${{TERMREVIVE_NO_AGENT-}}\" ] && [ -x {q} ]; then\n\
+                 \x20   if [ -z \"${{SSH_CONNECTION-}}\" ] && [ -z \"${{TERMREVIVE_NO_AGENT+set}}\" ] && [ -x {q} ]; then\n\
                  \x20       {q} {args} >/dev/null 2>&1 || true\n\
                  \x20   fi\n\
                  \x20   ;;\n\
@@ -531,7 +531,7 @@ mod tests {
              # Starts the termrevive agent when a terminal opens; `termrevive uninstall` removes this block.\n\
              case $- in\n\
              *i*)\n    \
-             if [ -z \"${SSH_CONNECTION-}\" ] && [ -z \"${TERMREVIVE_NO_AGENT-}\" ] && [ -x '/opt/homebrew/bin/termrevive' ]; then\n        \
+             if [ -z \"${SSH_CONNECTION-}\" ] && [ -z \"${TERMREVIVE_NO_AGENT+set}\" ] && [ -x '/opt/homebrew/bin/termrevive' ]; then\n        \
              '/opt/homebrew/bin/termrevive' agent --detach --restore --save-every 600 --on-pressure >/dev/null 2>&1 || true\n    \
              fi\n    \
              ;;\n\
@@ -707,6 +707,7 @@ mod tests {
                 "ssh",
             );
             check(true, &[("TERMREVIVE_NO_AGENT", "1")], false, "opted out");
+            check(true, &[("TERMREVIVE_NO_AGENT", "")], false, "set but empty");
         }
         // The binary gone: nothing, and the shell goes on.
         fs::remove_file(&fake).unwrap();
