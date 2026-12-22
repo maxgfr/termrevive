@@ -147,8 +147,8 @@ shows a notification; everything goes to its log.
   to let a terminal reopen its own windows again.
 - One agent at a time, whichever way it started: it holds a lock
   (`~/.local/state/termrevive/agent.lock`) and another one exits silently.
-  Installing one mode removes the other; running `install` again with nothing
-  changed does nothing.
+  Installing one mode removes the other, once the new one is in place;
+  running `install` again with nothing changed does nothing.
 
 - Auto-save runs every 10 minutes (`--interval`, 30 s at least), and also as
   soon as the Mac starts struggling — memory pressure rising to warn or

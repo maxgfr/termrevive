@@ -41,7 +41,7 @@ The shell hook's files, by `$SHELL` (a symlinked file is edited where it points)
 
 Other shells (nushell, elvish, xonsh…) are refused: suggest the LaunchAgent. Installing for one shell also refreshes the hook any other shell already has, so all start the same agent.
 
-Both run the same agent and only one runs at a time (a lock in the state directory): installing one mode removes the other. The shell hook does nothing over ssh (`$SSH_CONNECTION`), in non-interactive shells, or when `TERMREVIVE_NO_AGENT` is set, and costs one short process per new shell. Suggest the shell hook to a user bothered by the notification, and the LaunchAgent to one who wants saves to start before opening any terminal.
+Both run the same agent and only one runs at a time (a lock in the state directory): installing one mode removes the other once the new one is in place. The shell hook does nothing over ssh (`$SSH_CONNECTION`), in non-interactive shells, or when `TERMREVIVE_NO_AGENT` is set, and costs one short process per new shell. Suggest the shell hook to a user bothered by the notification, and the LaunchAgent to one who wants saves to start before opening any terminal.
 
 ## Change it
 

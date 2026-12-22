@@ -6,7 +6,7 @@
 //! and its lock (`<state>/agent.lock`) keeps it to one at a time: installing
 //! one way removes the other.
 
-use crate::launchd::{self, AgentConfig};
+use crate::launchd::{self, AgentConfig, Launchd};
 use crate::paths::tilde;
 use crate::procs;
 use crate::shell::{self, Dirs, Shell};
@@ -264,7 +264,7 @@ pub fn install_shell(config: &AgentConfig, store: &Store) -> Result<ShellInstall
     }
     // Only once the hook is in place: a startup file it cannot go into must
     // not leave the user with neither.
-    let removed = launchd::uninstall()?;
+    let removed = Launchd::open()?.uninstall()?;
     let args = launchd::agent_args(config);
     let current = store.running_agent().is_some_and(|a| {
         a.stamp == launchd::binary_stamp(&real)
@@ -302,17 +302,34 @@ pub struct LaunchAgentInstalled {
     pub stopped: Option<i32>,
 }
 
-/// Installs the LaunchAgent, in place of the shell hook if that was set up:
-/// its agent is stopped first, else launchd's would find the lock taken.
+/// Installs the LaunchAgent, in place of the shell hook if that was set up.
 pub fn install_launch_agent(config: &AgentConfig, store: &Store) -> Result<LaunchAgentInstalled> {
-    let (hooks, failed) = remove_hooks();
-    if let Some(e) = failed.into_iter().next() {
-        return Err(e);
-    }
+    let dirs = Dirs::from_env().ok();
+    install_launch_agent_in(&Launchd::open()?, dirs.as_ref(), config, store)
+}
+
+/// The hook and its agent go only once launchd has taken the new one: when it
+/// refuses, what worked before still does.
+fn install_launch_agent_in(
+    launchd: &Launchd,
+    dirs: Option<&Dirs>,
+    config: &AgentConfig,
+    store: &Store,
+) -> Result<LaunchAgentInstalled> {
+    let installed = launchd.install(config)?;
+    let (hooks, failed) = dirs.map(remove_hooks_in).unwrap_or_default();
     let stopped = if hooks.is_empty() { None } else { stop(store)? };
-    let installed = launchd::install(config)?;
-    if stopped.is_some() && installed.unchanged {
-        launchd::kickstart();
+    if stopped.is_some() {
+        // launchd's agent found the lock taken by the one just stopped, and
+        // exited: it is started again.
+        let until = std::time::Instant::now() + Duration::from_secs(15);
+        while store.running_agent().is_none() && std::time::Instant::now() < until {
+            launchd.kickstart();
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    if let Some(e) = failed.into_iter().next() {
+        return Err(e.context("the LaunchAgent is installed, but so is the shell hook still"));
     }
     Ok(LaunchAgentInstalled {
         installed,
@@ -333,7 +350,7 @@ pub struct Removed {
 /// Removes both ways, and stops an agent still running, also when a startup
 /// file keeps its hook.
 pub fn uninstall(store: &Store) -> Result<Removed> {
-    let plists = launchd::uninstall()?;
+    let plists = Launchd::open()?.uninstall()?;
     let (hooks, failed) = remove_hooks();
     let stopped = stop(store)?;
     Ok(Removed {
@@ -429,6 +446,48 @@ mod tests {
             std::fs::read_to_string(home.join(".zshrc")).unwrap(),
             damaged
         );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_refused_launch_agent_leaves_the_shell_hook_and_its_agent() {
+        let store = store::scratch("refused-agent");
+        let home = std::env::temp_dir().join(format!("termrevive-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let dirs = Dirs {
+            home: home.clone(),
+            zdotdir: None,
+            config: home.join(".config"),
+        };
+        let config = AgentConfig {
+            restore: false,
+            save_every: Some(600),
+            on_pressure: true,
+            backend: None,
+        };
+        let zshrc = home.join(".zshrc");
+        let block = shell::block(Shell::Zsh, Path::new("/bin/termrevive"), &config).unwrap();
+        shell::install(&zshrc, &block).unwrap();
+
+        let refusing = launchd::tests::stub(&home, "ProgramArguments");
+        let result = install_launch_agent_in(&refusing, Some(&dirs), &config, &store);
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&zshrc).unwrap(), block);
+
+        // Accepted, it replaces the hook.
+        let launchd = launchd::tests::stub(&home, "nothing");
+        let done = install_launch_agent_in(&launchd, Some(&dirs), &config, &store).unwrap();
+        assert_eq!(done.hooks, std::slice::from_ref(&zshrc));
+        assert_eq!(std::fs::read_to_string(&zshrc).unwrap(), "");
+        assert!(done.installed.path.exists());
+
+        // A hook that cannot be taken out is told, the new agent in place.
+        let damaged = format!("{}\n", shell::BEGIN);
+        std::fs::write(&zshrc, damaged).unwrap();
+        let result = install_launch_agent_in(&launchd, Some(&dirs), &config, &store);
+        let e = format!("{:#}", result.err().unwrap());
+        assert!(e.contains("is installed") && e.contains(".zshrc"), "{e}");
         let _ = std::fs::remove_dir_all(&home);
     }
 

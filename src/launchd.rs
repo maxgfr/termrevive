@@ -29,10 +29,16 @@ pub struct AgentConfig {
 }
 
 pub fn plist_path(label: &str) -> Result<PathBuf> {
-    Ok(crate::paths::home()
-        .context("no home directory")?
-        .join("Library/LaunchAgents")
-        .join(format!("{label}.plist")))
+    Ok(Launchd::open()?.plist_path(label))
+}
+
+/// launchd, and where the user's agents are.
+pub struct Launchd {
+    /// The `launchctl` to run.
+    launchctl: PathBuf,
+    agents: PathBuf,
+    /// Where the agent's log goes.
+    logs: PathBuf,
 }
 
 pub fn installed(label: &str) -> bool {
@@ -151,27 +157,164 @@ fn domain() -> String {
     format!("gui/{}", unsafe { libc::getuid() })
 }
 
-fn loaded(label: &str) -> bool {
-    exec::status(
-        Command::new("/bin/launchctl").args(["print", &format!("{}/{label}", domain())]),
-        exec::QUICK,
-    )
-    .is_ok_and(|s| s.success())
-}
+impl Launchd {
+    pub fn open() -> Result<Launchd> {
+        Ok(Launchd {
+            launchctl: "/bin/launchctl".into(),
+            agents: crate::paths::home()
+                .context("no home directory")?
+                .join("Library/LaunchAgents"),
+            logs: store::state_dir().join("logs"),
+        })
+    }
 
-/// Unloads `label` and waits until launchd has let go of it: `bootout`
-/// returns while a running job is still stopping, and bootstrapping the same
-/// label meanwhile fails with "Bootstrap failed: 5".
-fn bootout(label: &str) {
-    let _ = exec::status(
-        Command::new("/bin/launchctl").args(["bootout", &format!("{}/{label}", domain())]),
-        exec::QUICK,
-    );
-    for _ in 0..50 {
-        if !loaded(label) {
-            return;
+    fn plist_path(&self, label: &str) -> PathBuf {
+        self.agents.join(format!("{label}.plist"))
+    }
+
+    fn loaded(&self, label: &str) -> bool {
+        exec::status(
+            Command::new(&self.launchctl).args(["print", &format!("{}/{label}", domain())]),
+            exec::QUICK,
+        )
+        .is_ok_and(|s| s.success())
+    }
+
+    /// Unloads `label` and waits until launchd has let go of it: `bootout`
+    /// returns while a running job is still stopping, and bootstrapping the same
+    /// label meanwhile fails with "Bootstrap failed: 5".
+    fn bootout(&self, label: &str) {
+        let _ = exec::status(
+            Command::new(&self.launchctl).args(["bootout", &format!("{}/{label}", domain())]),
+            exec::QUICK,
+        );
+        for _ in 0..50 {
+            if !self.loaded(label) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    /// Writes and loads the job `label`; returns its plist, and whether it was
+    /// left as it was, being up to date. When launchd refuses the new job, the
+    /// previous one comes back.
+    fn install_one(&self, label: &str, body: &str) -> Result<(PathBuf, bool)> {
+        let path = self.plist_path(label);
+        let previous = fs::read(&path).ok();
+        if up_to_date(previous.as_deref(), body, || self.loaded(label)) {
+            return Ok((path, true));
+        }
+        let was_loaded = previous.is_some() && self.loaded(label);
+        fs::create_dir_all(&self.agents)?;
+        self.bootout(label);
+        let Err(e) = self.load(&path, body.as_bytes()) else {
+            return Ok((path, false));
+        };
+        // Whatever launchd kept of the new job goes before the old one returns.
+        self.bootout(label);
+        let back = match previous {
+            None => fs::remove_file(&path).or_else(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(e.into()),
+            }),
+            Some(old) if was_loaded => self.load(&path, &old),
+            Some(old) => fs::write(&path, old).map_err(Into::into),
+        };
+        Err(match back {
+            Ok(()) => e,
+            Err(back) => e.context(format!(
+                "the previous {} could not be put back either ({back:#})",
+                path.display()
+            )),
+        })
+    }
+
+    /// Writes the plist `path` and loads its job.
+    fn load(&self, path: &Path, body: &[u8]) -> Result<()> {
+        fs::write(path, body).with_context(|| format!("writing {}", path.display()))?;
+        let out = exec::output(
+            Command::new(&self.launchctl)
+                .args(["bootstrap", &domain()])
+                .arg(path),
+            None,
+            exec::QUICK,
+        )?;
+        if !out.status.success() {
+            bail!(
+                "launchctl bootstrap {} failed: {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+
+    /// Unloads and deletes the job `label`, if its plist is there. Without one,
+    /// launchd is left alone: a job is ours only through the plist under the
+    /// home directory in use, and a `HOME` pointed elsewhere (a test, a sandbox)
+    /// must not stop the user's real agent.
+    fn remove(&self, label: &str) -> Result<Option<PathBuf>> {
+        let path = self.plist_path(label);
+        if !path.exists() {
+            return Ok(None);
+        }
+        self.bootout(label);
+        fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        Ok(Some(path))
+    }
+
+    /// Starts the agent's job when it is loaded but not running: an agent that
+    /// found the lock taken (by one the shell hook started) exited, and launchd
+    /// does not start it again by itself. Not a new registration: macOS shows
+    /// nothing.
+    pub fn kickstart(&self) {
+        let _ = exec::status(
+            Command::new(&self.launchctl)
+                .args(["kickstart", &format!("{}/{AGENT_LABEL}", domain())]),
+            exec::QUICK,
+        );
+    }
+
+    /// Installs the agent (replacing any previous one, legacy agents included),
+    /// unless it is already installed as asked.
+    pub fn install(&self, config: &AgentConfig) -> Result<Installed> {
+        let real = std::env::current_exe()?.canonicalize()?;
+        let exe = stable_exe(&real);
+        fs::create_dir_all(&self.logs)?;
+        // Started once at login; restarted only if it crashes.
+        let trigger = "\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n";
+        let args = agent_args(config);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let body = plist(
+            AGENT_LABEL,
+            &exe,
+            &refs,
+            &env_overrides(),
+            trigger,
+            &self.logs.join("agent.log"),
+            &binary_stamp(&real),
+        );
+        let (path, unchanged) = self.install_one(AGENT_LABEL, &body)?;
+        // Only once this one is loaded: a refusal must not leave the user without.
+        let mut removed = Vec::new();
+        for label in LEGACY_LABELS {
+            removed.extend(self.remove(label)?);
+        }
+        Ok(Installed {
+            path,
+            removed,
+            unchanged,
+        })
+    }
+
+    /// Removes the agent and any legacy agent: those whose plist is there.
+    pub fn uninstall(&self) -> Result<Vec<PathBuf>> {
+        let mut removed = Vec::new();
+        for label in std::iter::once(AGENT_LABEL).chain(LEGACY_LABELS) {
+            removed.extend(self.remove(label)?);
+        }
+        Ok(removed)
     }
 }
 
@@ -181,33 +324,6 @@ fn bootout(label: &str) {
 /// "background item added" notice for nothing.
 fn up_to_date(current: Option<&[u8]>, body: &str, loaded: impl FnOnce() -> bool) -> bool {
     current == Some(body.as_bytes()) && loaded()
-}
-
-/// Writes and loads the job `label`; returns its plist, and whether it was
-/// left as it was, being up to date.
-fn install_one(label: &str, body: &str) -> Result<(PathBuf, bool)> {
-    let path = plist_path(label)?;
-    if up_to_date(fs::read(&path).ok().as_deref(), body, || loaded(label)) {
-        return Ok((path, true));
-    }
-    fs::create_dir_all(path.parent().unwrap())?;
-    bootout(label);
-    fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
-    let out = exec::output(
-        Command::new("/bin/launchctl")
-            .args(["bootstrap", &domain()])
-            .arg(&path),
-        None,
-        exec::QUICK,
-    )?;
-    if !out.status.success() {
-        bail!(
-            "launchctl bootstrap {} failed: {}",
-            path.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok((path, false))
 }
 
 /// The binary path the agents run. A Homebrew keg path
@@ -281,31 +397,6 @@ pub fn legacy_installed() -> Vec<&'static str> {
     LEGACY_LABELS.into_iter().filter(|l| installed(l)).collect()
 }
 
-/// Unloads and deletes the job `label`, if its plist is there. Without one,
-/// launchd is left alone: a job is ours only through the plist under the
-/// home directory in use, and a `HOME` pointed elsewhere (a test, a sandbox)
-/// must not stop the user's real agent.
-fn remove(label: &str) -> Result<Option<PathBuf>> {
-    let path = plist_path(label)?;
-    if !path.exists() {
-        return Ok(None);
-    }
-    bootout(label);
-    fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
-    Ok(Some(path))
-}
-
-/// Starts the agent's job when it is loaded but not running: an agent that
-/// found the lock taken (by one the shell hook started) exited, and launchd
-/// does not start it again by itself. Not a new registration: macOS shows
-/// nothing.
-pub fn kickstart() {
-    let _ = exec::status(
-        Command::new("/bin/launchctl").args(["kickstart", &format!("{}/{AGENT_LABEL}", domain())]),
-        exec::QUICK,
-    );
-}
-
 /// What [`install`] did.
 pub struct Installed {
     /// The agent's plist.
@@ -316,49 +407,8 @@ pub struct Installed {
     pub unchanged: bool,
 }
 
-/// Installs the agent (replacing any previous one, legacy agents included),
-/// unless it is already installed as asked.
-pub fn install(config: &AgentConfig) -> Result<Installed> {
-    let mut removed = Vec::new();
-    for label in LEGACY_LABELS {
-        removed.extend(remove(label)?);
-    }
-    let real = std::env::current_exe()?.canonicalize()?;
-    let exe = stable_exe(&real);
-    let logs = store::state_dir().join("logs");
-    fs::create_dir_all(&logs)?;
-    // Started once at login; restarted only if it crashes.
-    let trigger = "\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n";
-    let args = agent_args(config);
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let body = plist(
-        AGENT_LABEL,
-        &exe,
-        &refs,
-        &env_overrides(),
-        trigger,
-        &logs.join("agent.log"),
-        &binary_stamp(&real),
-    );
-    let (path, unchanged) = install_one(AGENT_LABEL, &body)?;
-    Ok(Installed {
-        path,
-        removed,
-        unchanged,
-    })
-}
-
-/// Removes the agent and any legacy agent: those whose plist is there.
-pub fn uninstall() -> Result<Vec<PathBuf>> {
-    let mut removed = Vec::new();
-    for label in std::iter::once(AGENT_LABEL).chain(LEGACY_LABELS) {
-        removed.extend(remove(label)?);
-    }
-    Ok(removed)
-}
-
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     #[test]
@@ -450,6 +500,72 @@ mod tests {
         let never = || -> bool { panic!("launchctl is asked only when the file matches") };
         assert!(!up_to_date(Some(b"<plist>old</plist>"), body, never));
         assert!(!up_to_date(None, body, never));
+    }
+
+    /// A `launchctl` that notes how it is run and keeps the label it loads in
+    /// `loaded`; it refuses a plist holding `refuse`.
+    pub fn stub(dir: &Path, refuse: &str) -> Launchd {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(dir).unwrap();
+        let launchctl = dir.join("launchctl");
+        let d = dir.display();
+        let script = format!(
+            "#!/bin/sh\necho \"$1\" >> '{d}/calls'\ncase $1 in\n\
+             print) test -e '{d}/loaded' ;;\n\
+             bootout) rm -f '{d}/loaded' ;;\n\
+             bootstrap)\n  if grep -q '{refuse}' \"$3\"; then echo refused >&2; exit 5; fi\n\
+             \x20 cp \"$3\" '{d}/loaded' ;;\nesac\n"
+        );
+        fs::write(&launchctl, script).unwrap();
+        fs::set_permissions(&launchctl, fs::Permissions::from_mode(0o755)).unwrap();
+        Launchd {
+            launchctl,
+            agents: dir.join("LaunchAgents"),
+            logs: dir.join("logs"),
+        }
+    }
+
+    #[test]
+    fn a_job_launchd_refuses_leaves_the_previous_one_in_place() {
+        let dir = std::env::temp_dir().join(format!("termrevive-refused-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let launchd = stub(&dir, "new");
+        let plist = launchd.plist_path(AGENT_LABEL);
+        let refused = || {
+            let e = launchd.install_one(AGENT_LABEL, "new").unwrap_err();
+            assert!(format!("{e:#}").contains("refused"), "{e:#}");
+        };
+
+        // None before: none after.
+        refused();
+        assert!(!plist.exists());
+
+        // One that runs is loaded again, as it was.
+        assert_eq!(
+            launchd.install_one(AGENT_LABEL, "old").unwrap(),
+            (plist.clone(), false)
+        );
+        refused();
+        assert_eq!(fs::read_to_string(&plist).unwrap(), "old");
+        assert_eq!(fs::read_to_string(dir.join("loaded")).unwrap(), "old");
+
+        // One that was not loaded stays so.
+        fs::remove_file(dir.join("loaded")).unwrap();
+        refused();
+        assert_eq!(fs::read_to_string(&plist).unwrap(), "old");
+        assert!(!dir.join("loaded").exists());
+
+        // The legacy agents go once the new one is loaded, not before.
+        let legacy = launchd.plist_path(LEGACY_LABELS[0]);
+        fs::write(&legacy, "legacy").unwrap();
+        let config = parse_agent_args(&["agent".into(), "--restore".into()]).unwrap();
+        let refusing = stub(&dir, "ProgramArguments");
+        assert!(refusing.install(&config).is_err());
+        assert!(legacy.exists());
+        let done = stub(&dir, "nothing").install(&config).unwrap();
+        assert_eq!(done.removed, std::slice::from_ref(&legacy));
+        assert!(!legacy.exists() && plist.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
