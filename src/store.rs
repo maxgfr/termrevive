@@ -6,6 +6,8 @@
 
 use crate::model::{Boot, Snapshot};
 use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Local};
+use std::cmp::Reverse;
 use std::fs;
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -71,6 +73,41 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = full_sync(&d);
     }
     Ok(())
+}
+
+/// Creates the empty file a snapshot taken at `at` goes into and returns its
+/// path: `<timestamp>.json`, or `<timestamp>-2.json` and so on when that one is
+/// taken. Two saves can fall in the same second, whose name also comes back
+/// when the clocks do.
+fn reserve(dir: &Path, at: &DateTime<Local>) -> Result<PathBuf> {
+    let stamp = at.format("%Y%m%d-%H%M%S");
+    let mut n = 1;
+    loop {
+        let path = dir.join(match n {
+            1 => format!("{stamp}.json"),
+            _ => format!("{stamp}-{n}.json"),
+        });
+        let new = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path);
+        match new {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
+        }
+    }
+}
+
+/// What orders two snapshots written at the same instant: the time in their
+/// name, then the number [`reserve`] added to it.
+fn name_order(path: &Path) -> (String, u32) {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let number = stem
+        .get(16..)
+        .and_then(|n| Some((stem.get(..15)?.to_string(), n.parse().ok()?)));
+    number.unwrap_or_else(|| (stem.into_owned(), 1))
 }
 
 /// Flushes `f` to the disk itself. On macOS `fsync` only hands the data to
@@ -243,8 +280,11 @@ impl Store {
             atomic_write(&self.previous_boot_path(), &latest.bytes)?;
         }
         let json = serde_json::to_vec_pretty(snap)?;
-        let path = dir.join(format!("{}.json", snap.taken_at.format("%Y%m%d-%H%M%S")));
-        atomic_write(&path, &json)?;
+        let path = reserve(&dir, &snap.taken_at)?;
+        if let Err(e) = atomic_write(&path, &json) {
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
         atomic_write(&self.latest_path(), &json)?;
         let all = self.list()?;
         let (kept, old) = all.split_at(all.len().min(KEEP));
@@ -330,8 +370,7 @@ impl Store {
                 (at, p)
             })
             .collect();
-        paths.sort();
-        paths.reverse();
+        paths.sort_by_cached_key(|(at, p)| Reverse((*at, name_order(p))));
         Ok(paths.into_iter().map(|(_, p)| p).collect())
     }
 
@@ -767,6 +806,34 @@ mod tests {
         assert_eq!(store.login_restore_tried(), None);
         store.mark_login_restore_tried(&boot(5, "E")).unwrap();
         assert_eq!(store.login_restore_tried(), Some(boot(5, "E")));
+    }
+
+    #[test]
+    fn snapshots_taken_in_the_same_second_are_all_kept() {
+        let store = scratch("same-second");
+        let at = chrono::Local::now();
+        let save = |panes: usize| {
+            let mut s = with_panes(&boot(1, "A"), panes);
+            s.taken_at = at;
+            store.write(&s).unwrap()
+        };
+        let written: Vec<PathBuf> = (1..=11).map(save).collect();
+        let stamp = at.format("%Y%m%d-%H%M%S");
+        let dir = store.snapshots_dir();
+        assert_eq!(written[0], dir.join(format!("{stamp}.json")));
+        assert_eq!(written[1], dir.join(format!("{stamp}-2.json")));
+        // Also on a file system whose times cannot tell them apart.
+        let now = SystemTime::now();
+        for p in &written {
+            set_mtime(p, now);
+        }
+        let listed = store.list().unwrap();
+        assert!(listed.iter().eq(written.iter().rev()), "{listed:?}");
+        let panes: Vec<usize> = written
+            .iter()
+            .map(|p| read(p).unwrap().pane_count())
+            .collect();
+        assert_eq!(panes, (1..=11).collect::<Vec<_>>());
     }
 
     #[test]
