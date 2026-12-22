@@ -224,7 +224,8 @@ Your rules come first (matched on the program or on the harness name), then
 each harness's resume command for agent sessions, then the built-ins
 (`builtin_rules = false` to drop them): editors, pagers, `ssh`, `htop`,
 `lazygit`… → rerun `{argv}`; an `ssh` or `mosh` that runs a command on the
-remote host (`ssh host 'rm -rf build'`) is only typed, and so is a `mosh`
+remote host (`ssh host 'rm -rf build'`, `ssh -o RemoteCommand=…`) is only
+typed, and so are an `ssh` with a `LocalCommand` option and a `mosh`
 with `--ssh`/`--server`/`--client`, whose value may hold spaces that a live
 session no longer shows. Variables: `{argv}`,
 `{cwd}`, `{session_id}`, `{session_cwd}`, `{session_name}`
@@ -233,7 +234,9 @@ brace is `{{` or `}}` (`awk '{{print $1}}'`), and `termrevive doctor` points
 out a template that can't be filled. A rule without `cwd` runs in the pane's
 directory, or, when it matches an agent session, in the session's own
 directory (its project or worktree). Commands are typed in your interactive
-shell, so aliases (`claude=…`) apply.
+shell, so aliases (`claude=…`) apply. A command that is only typed fits on one
+line, so that nothing runs before you press Enter: the lines of a template are
+joined with `;`, a line break in an argument is written `$'\n'`.
 
 ## How it works
 

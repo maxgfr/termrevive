@@ -227,14 +227,17 @@ impl Config {
             };
         }
         for rule in self.builtins() {
-            if let Some(mut l) = self.apply(&rule, pane, &base.cwd) {
-                // A shell on the remote host comes back on its own; a command
-                // run there is only typed, like any unknown command.
-                l.run &= !remote_command(&program.argv);
+            // A shell on the remote host comes back on its own; a command
+            // run there is only typed, like any unknown command.
+            let rule = Rule {
+                run: rule.run && !remote_command(&program.argv),
+                ..rule
+            };
+            if let Some(l) = self.apply(&rule, pane, &base.cwd) {
                 return l;
             }
         }
-        let cmd = render(&self.default.command, pane, true).filter(|c| !c.is_empty());
+        let cmd = command(&self.default.command, pane, self.default.run).filter(|c| !c.is_empty());
         Launch {
             input: cmd,
             run: self.default.run,
@@ -252,11 +255,11 @@ impl Config {
         {
             return None;
         }
-        let cmd = render(&rule.command, pane, true)?;
+        let cmd = command(&rule.command, pane, rule.run)?;
         let cwd = rule
             .cwd
             .as_deref()
-            .and_then(|c| render(c, pane, false))
+            .and_then(|c| render(c, pane, str::to_string))
             .filter(|c| Path::new(c).is_dir())
             .unwrap_or_else(|| fallback_cwd.to_string());
         Some(Launch {
@@ -270,7 +273,9 @@ impl Config {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Launch {
     pub cwd: String,
-    /// Text typed into the new shell, if any.
+    /// Text typed into the new shell, if any. Without `run` it holds no
+    /// control character: a terminal passes them on as keys, and a newline
+    /// would run what comes before it.
     pub input: Option<String>,
     /// Whether Enter is pressed after `input`.
     pub run: bool,
@@ -337,15 +342,32 @@ fn check(template: &str) -> Option<String> {
     }
 }
 
-/// Fills `{var}` placeholders; `None` if one is unknown or unavailable. With
-/// `quote` the result is a command line and every value is shell-quoted;
-/// without, it is a path and values are left as they are.
-fn render(template: &str, pane: &Pane, quote: bool) -> Option<String> {
+/// The command line `template` gives for `pane`, with every value quoted for
+/// the shell. One that is only typed (`run` false) fits on a line and holds no
+/// control character, so that nothing runs before Enter is pressed.
+fn command(template: &str, pane: &Pane, run: bool) -> Option<String> {
+    if run {
+        return render(template, pane, shell_quote);
+    }
+    let line = render(template, pane, |v| quote_escaping(v, char::is_control))?;
+    // What is left comes from the template: its lines are joined.
+    Some(if line.contains(char::is_control) {
+        line.split(['\n', '\r'])
+            .map(|l| l.replace('\t', " ").replace(char::is_control, ""))
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ")
+    } else {
+        line
+    })
+}
+
+/// Fills `{var}` placeholders, each value going through `value`; `None` if
+/// one is unknown or unavailable.
+fn render(template: &str, pane: &Pane, value: impl Fn(&str) -> String) -> Option<String> {
     let program = pane.program.as_ref();
     let agent = program.and_then(|p| p.agent.as_ref());
-    let value = |s: &str| {
-        if quote { shell_quote(s) } else { s.to_string() }
-    };
     let mut out = String::new();
     for piece in parse(template).ok()? {
         match piece {
@@ -354,7 +376,7 @@ fn render(template: &str, pane: &Pane, quote: bool) -> Option<String> {
                 "argv" => program?
                     .argv
                     .iter()
-                    .map(|a| shell_quote(a))
+                    .map(|a| value(a))
                     .collect::<Vec<_>>()
                     .join(" "),
                 "cwd" => value(&pane.cwd),
@@ -368,8 +390,9 @@ fn render(template: &str, pane: &Pane, quote: bool) -> Option<String> {
     Some(out)
 }
 
-/// Whether an `ssh` or `mosh` command line runs a command on the remote host
-/// (`ssh host 'rm -rf build'`) rather than opening a shell there.
+/// Whether an `ssh` or `mosh` command line runs a command, on the remote host
+/// (`ssh host 'rm -rf build'`) or on this one, rather than only opening a
+/// shell there.
 fn remote_command(argv: &[String]) -> bool {
     match argv.first().map(|a| crate::procs::basename(a)) {
         Some("ssh") => ssh_remote_command(argv),
@@ -379,7 +402,7 @@ fn remote_command(argv: &[String]) -> bool {
 }
 
 fn ssh_remote_command(argv: &[String]) -> bool {
-    // Options that take a value, as `-p 22` or `-p22`.
+    // Options that take a value, as `-p 22` or `-p22` (`getopt` in ssh.c).
     const VALUED: &str = "BbcDEeFIiJLlmOoPpQRSWw";
     let mut args = argv[1..].iter();
     let mut positional = 0;
@@ -391,10 +414,16 @@ fn ssh_remote_command(argv: &[String]) -> bool {
         if let Some(flags) = a.strip_prefix('-').filter(|f| !f.is_empty()) {
             // Flags can be grouped (`-vp 22`); the first that takes a value
             // ends the group, its value being the rest or the next argument.
-            if let Some(i) = flags.find(|c| VALUED.contains(c))
-                && i + 1 == flags.len()
-            {
-                args.next();
+            if let Some(i) = flags.find(|c| VALUED.contains(c)) {
+                let inline = &flags[i + 1..];
+                let value = if inline.is_empty() {
+                    args.next().map(String::as_str).unwrap_or_default()
+                } else {
+                    inline
+                };
+                if flags[i..].starts_with('o') && ssh_option_runs_command(value) {
+                    return true;
+                }
             }
         } else {
             positional += 1;
@@ -402,6 +431,17 @@ fn ssh_remote_command(argv: &[String]) -> bool {
     }
     // The destination, then the command.
     positional > 1
+}
+
+/// Whether the value of an `-o` option gives ssh a command to run once
+/// connected: `RemoteCommand=…` there, `LocalCommand=…` here. Read as a line
+/// of `ssh_config`: a keyword in any case, then blanks or a `=`.
+fn ssh_option_runs_command(option: &str) -> bool {
+    let separator = |c: char| c.is_whitespace() || c == '=' || c == '"';
+    let option = option.trim_start_matches(separator);
+    let (keyword, value) = option.split_once(separator).unwrap_or((option, ""));
+    ["remotecommand", "localcommand"].contains(&keyword.to_ascii_lowercase().as_str())
+        && !value.trim_matches(separator).eq_ignore_ascii_case("none")
 }
 
 /// mosh's options (`mosh.pl`, parsed by Getopt::Long with its defaults):
@@ -480,7 +520,43 @@ fn mosh_remote_command(argv: &[String]) -> bool {
     positional > 1
 }
 
+/// `s` as one word for the shell. A newline is kept as it is, within quotes,
+/// which every shell but csh reads. Other control characters are keys to the
+/// shell's line editor (Tab completes, Ctrl-C drops the line and lets the
+/// rest run on its own): they are escaped.
 pub fn shell_quote(s: &str) -> String {
+    quote_escaping(s, |c| c.is_control() && c != '\n')
+}
+
+/// `s` as one word for the shell, the characters `escape` picks written as
+/// `$'\ooo'`, which zsh, bash and ksh read back.
+fn quote_escaping(s: &str, escape: impl Fn(char) -> bool) -> String {
+    if s.contains(&escape) {
+        let mut out = String::new();
+        let mut rest = s;
+        while let Some(at) = rest.find(&escape) {
+            if at > 0 {
+                out += &shell_quote(&rest[..at]);
+            }
+            rest = &rest[at..];
+            let end = rest.find(|c| !escape(c)).unwrap_or(rest.len());
+            out += "$'";
+            for b in rest[..end].bytes() {
+                out += &match b {
+                    b'\n' => "\\n".to_string(),
+                    b'\r' => "\\r".to_string(),
+                    b'\t' => "\\t".to_string(),
+                    _ => format!("\\{b:03o}"),
+                };
+            }
+            out += "'";
+            rest = &rest[end..];
+        }
+        if !rest.is_empty() {
+            out += &shell_quote(rest);
+        }
+        return out;
+    }
     // `~` is left out: it expands at the start of a word and, in bash, after
     // a `=` or `:`. A leading `=` is zsh's `=command` expansion.
     let safe = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
@@ -646,10 +722,10 @@ mod tests {
     fn literal_braces_and_unknown_variables() {
         let p = pane("awk", &["awk"], None);
         assert_eq!(
-            render("awk '{{print $1}}' {argv}", &p, true).as_deref(),
+            render("awk '{{print $1}}' {argv}", &p, shell_quote).as_deref(),
             Some("awk '{print $1}' awk")
         );
-        assert_eq!(render("awk '{print $1}'", &p, true), None);
+        assert_eq!(render("awk '{print $1}'", &p, shell_quote), None);
         assert_eq!(check("cd {session_cwd} && {argv} {{x}}"), None);
         assert!(
             check("awk '{print $1}'")
@@ -716,6 +792,13 @@ mod tests {
             "ssh -p2222 -L 8080:localhost:80 host",
             "ssh -vA -i key host",
             "ssh -o ServerAliveInterval=30 host",
+            "ssh -B en0 -b 10.0.0.1 -c aes128-ctr -D 1080 -E log -e none host",
+            "ssh -F config -I lib.so -J jump -l me -m hmac-sha2-256 -P tag host",
+            "ssh -R 1:h:2 -S none -w 0:0 -o Compression=yes host",
+            "ssh -oServerAliveInterval=30 host -p 22",
+            "ssh -o RemoteCommand=none host",
+            "ssh -o ProxyCommand=nc host",
+            "ssh -l RemoteCommand=x host",
             "mosh host",
             "mosh -p 60001 host",
             "mosh -port 60001 host",
@@ -730,6 +813,15 @@ mod tests {
             "ssh host rm -rf build",
             "ssh -t host htop",
             "ssh -p 22 host -- ls",
+            "ssh host -p 22 ls",
+            "ssh -s host sftp",
+            "ssh -o RemoteCommand=uptime host",
+            "ssh -oRemoteCommand=uptime host",
+            "ssh -to RemoteCommand=uptime host",
+            "ssh -vtoRemoteCommand=uptime host",
+            "ssh -o remotecommand=uptime host",
+            "ssh host -o REMOTECOMMAND=uptime",
+            "ssh -o PermitLocalCommand=yes -o LocalCommand=make host",
             "mosh host -- tmux attach",
             "mosh --ssh ssh host top",
             "mosh --ssh=ssh -p 22 host",
@@ -743,11 +835,67 @@ mod tests {
         ] {
             assert!(!run(command), "{command}");
         }
+        // As `ssh_config` writes it, with blanks or quotes.
+        for option in [
+            "RemoteCommand uptime",
+            " RemoteCommand = uptime",
+            "RemoteCommand\t\"uptime\"",
+            "\"RemoteCommand\" uptime",
+        ] {
+            let l = Config::default().launch(&pane("ssh", &["ssh", "-o", option, "host"], None));
+            assert!(!l.run, "{option:?}");
+        }
         // A rule of yours is taken as it is.
         let cfg: Config =
             toml::from_str("[[rule]]\nmatch = \"ssh\"\ncommand = \"{argv}\"\nrun = true\n")
                 .unwrap();
         assert!(cfg.launch(&pane("ssh", &["ssh", "host", "ls"], None)).run);
+    }
+
+    #[test]
+    fn a_command_only_typed_never_holds_a_key_that_runs_it() {
+        let argv = [
+            "python3",
+            "-c",
+            "import os\nos.remove('x')\r\n\u{3}\u{85}é\t",
+        ];
+        let l = Config::default().launch(&pane("python3", &argv, None));
+        let input = l.input.unwrap();
+        assert!(!l.run && !input.contains(char::is_control), "{input:?}");
+        // zsh and bash read the very argument back.
+        for shell in ["/bin/zsh", "/bin/bash"] {
+            let out = std::process::Command::new(shell)
+                .args(["-fc", &input.replacen("python3 -c", "printf %s", 1)])
+                .env("LC_ALL", "en_US.UTF-8")
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), argv[2], "{shell}");
+        }
+
+        // A template of several lines comes as one.
+        let typed = |config: &str| {
+            let l = toml::from_str::<Config>(config).unwrap().launch(&pane(
+                "make",
+                &["make", "a\nb"],
+                None,
+            ));
+            (l.input.unwrap(), l.run)
+        };
+        let command = r#"command = "\n cd x\r\n\n\t{argv}\n""#;
+        for config in [
+            format!("[default]\n{command}\nrun = false\n"),
+            format!("[[rule]]\nmatch = \"make\"\n{command}\nrun = false\n"),
+        ] {
+            assert_eq!(typed(&config), (r"cd x; make a$'\n'b".into(), false));
+        }
+        // With `run`, the lines are yours to run.
+        let config = format!("[[rule]]\nmatch = \"make\"\n{command}\n");
+        assert_eq!(
+            typed(&config),
+            ("\n cd x\r\n\n\tmake 'a\nb'\n".into(), true)
+        );
+        // Even then, a value cannot press Ctrl-C and have its rest run.
+        assert_eq!(shell_quote("a b\u{3}\nid"), "'a b'$'\\003''\nid'");
     }
 
     #[test]
