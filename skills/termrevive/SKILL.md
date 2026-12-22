@@ -19,7 +19,7 @@ When the CLI is missing, never install it on your own: tell the user, show them 
 version=1.7.1
 target=$([ "$(uname -m)" = arm64 ] && echo aarch64 || echo x86_64)-apple-darwin
 base=https://github.com/maxgfr/termrevive/releases/download/v$version
-cd "$(mktemp -d)" &&
+dir=$(mktemp -d) && cd "$dir" &&
   curl -fsSLO "$base/termrevive-$target" && curl -fsSLO "$base/SHA256SUMS" &&
   grep " termrevive-$target\$" SHA256SUMS | shasum -a 256 -c - &&
   gh attestation verify "termrevive-$target" --repo maxgfr/termrevive &&

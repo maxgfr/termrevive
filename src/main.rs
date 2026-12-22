@@ -2359,4 +2359,57 @@ mod tests {
             .collect();
         assert_eq!(pinned, [format!("version={}", env!("CARGO_PKG_VERSION"))]);
     }
+
+    /// The download of the skill, with stubs for every command that reaches
+    /// out, run from a directory whose files it must not touch.
+    #[test]
+    fn the_skill_downloads_nothing_without_a_directory_of_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("termrevive-skill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (bin, here, tmp) = (dir.join("bin"), dir.join("here"), dir.join("tmp"));
+        for d in [&bin, &here, &tmp] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let stub = |name: &str, body: &str| {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // `curl -fsSLO URL` writes the last part of the address.
+        stub("curl", "echo \"new termrevive-x\" > \"${2##*/}\"");
+        stub("grep", "echo line");
+        for name in ["shasum", "gh"] {
+            stub(name, "cat > /dev/null");
+        }
+        let snippet = SKILL.split("```sh\n").nth(1).unwrap();
+        let snippet = snippet.split("```").next().unwrap();
+        assert!(snippet.contains("curl") && snippet.contains("install -m 755"));
+        std::fs::write(here.join("SHA256SUMS"), "mine").unwrap();
+        let installed = dir.join(".local/bin/termrevive");
+        let run = |shell: &str| {
+            std::process::Command::new(shell)
+                .args(["-c", snippet])
+                .current_dir(&here)
+                .env("HOME", &dir)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        for shell in ["/bin/sh", "/bin/zsh"] {
+            stub("mktemp", "exit 1");
+            assert!(!run(shell), "{shell}");
+            assert!(!installed.exists());
+            stub("mktemp", &format!("echo '{}'", tmp.display()));
+            assert!(run(shell), "{shell}");
+            std::fs::remove_file(&installed).unwrap();
+            assert_eq!(std::fs::read_dir(&here).unwrap().count(), 1);
+            let mine = std::fs::read_to_string(here.join("SHA256SUMS")).unwrap();
+            assert_eq!(mine, "mine");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
