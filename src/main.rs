@@ -718,11 +718,22 @@ fn save(
         }
         bail!("no supported terminal is running ({})", backend::names());
     };
+    // Nothing was read: the windows of the previous snapshot, dated of now,
+    // would pass for what is open.
+    if snap.windows.is_empty() && !cap.errors.is_empty() {
+        if auto {
+            notes.note("skip: no running terminal could be read".into());
+            return Ok(());
+        }
+        bail!("nothing saved: no running terminal could be read");
+    }
     let latest = store.latest_readable();
     // latest.json missing or damaged: rewritten even when nothing changed.
     let repair = latest.as_ref().is_some_and(|l| l.fallback);
     let latest = latest.map(|l| l.snap);
+    let read = snap.windows.len();
     carry_over(&mut snap, latest.as_ref(), &cap.errors);
+    let kept = snap.windows.len() - read;
     if snap.pane_count() == 0 {
         if auto {
             notes.note("skip: no open terminal".into());
@@ -755,6 +766,12 @@ fn save(
         // longer the snapshot from before it.
         store.mark_saved_by_hand(&snap.boot())?;
         println!("saved {} → {}", summary(&snap), path.display());
+        if let Some(l) = latest.filter(|_| kept > 0) {
+            println!(
+                "{kept} of these window(s) could not be read now: they come from the snapshot of {}",
+                l.taken_at.format("%F %T")
+            );
+        }
     }
     Ok(())
 }
@@ -1800,6 +1817,46 @@ mod tests {
             delay_ms: 0,
         };
         replay(groups, &r, store, &|_| {})
+    }
+
+    #[test]
+    fn a_save_that_could_read_nothing_is_not_one() {
+        let store = store::scratch("save-unreadable");
+        let calls = Calls::default();
+        let mut w = win("a", "/");
+        w[0].backend = "unreadable".into();
+        let before = snap(&boot(1, "A"), w);
+        store.write(&before).unwrap();
+        let bytes = std::fs::read(store.latest_path()).unwrap();
+        let save_with = |backends: &[Box<dyn Backend>], auto: bool| {
+            save(backends, auto, &store, &mut Notes::new(auto), None)
+        };
+
+        // By hand it fails; the agent goes on. Either way nothing is written,
+        // also in a later boot than the snapshot's.
+        let unreadable = [fake("unreadable", true, 1, false, &calls)];
+        let err = save_with(&unreadable, false).unwrap_err().to_string();
+        assert!(err.starts_with("nothing saved"), "{err}");
+        save_with(&unreadable, true).unwrap();
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert_eq!(std::fs::read(store.latest_path()).unwrap(), bytes);
+        assert_eq!(store.saved_by_hand(), None);
+
+        // Beside a terminal that answers, its windows are kept.
+        let readable = Fake {
+            name: "ok",
+            running: true,
+            open: 1,
+            fails: false,
+            host: i32::MAX,
+            tells_tty: false,
+            calls: calls.clone(),
+        };
+        let [unreadable] = unreadable;
+        save_with(&[unreadable, Box::new(readable)], false).unwrap();
+        let latest = store.latest().unwrap().unwrap();
+        assert_eq!(latest.backends(), ["ok", "unreadable"]);
+        assert!(store.saved_by_hand().is_some());
     }
 
     #[test]

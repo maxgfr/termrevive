@@ -58,7 +58,7 @@ Every change below edits the user's login items or shell startup files: say what
 ## When something looks wrong
 
 - `agent: not running` with the shell hook: normal until a terminal opens; open one (or re-run `install --shell`). With the LaunchAgent and saving on, read the log.
-- No recent `last save:`: read the end of the log. `skip: waiting for the auto-restore of this boot` means no restore happened since the reboot yet (`termrevive restore` does it); `skip: no supported terminal is running` and `skip: no open terminal` are expected; `warning:` lines name a terminal it could not read (see `termrevive doctor`).
+- No recent `last save:`: read the end of the log. `skip: waiting for the auto-restore of this boot` means no restore happened since the reboot yet (`termrevive restore` does it); `skip: no supported terminal is running` and `skip: no open terminal` are expected; `warning:` lines name a terminal it could not read (see `termrevive doctor`), and with `skip: no running terminal could be read` nothing is saved until one answers.
 - The notification still appears: the LaunchAgent is installed; `termrevive status` shows it, and `install --shell` replaces it.
 - A shell hook that never starts: check `echo $SHELL` matches the shell in use, that `TERMREVIVE_NO_AGENT` is unset, and the `warning:` lines of `status`. With sh or dash, the terminal must start a login shell (macOS terminals do by default).
 

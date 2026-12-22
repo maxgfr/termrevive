@@ -71,6 +71,10 @@ termrevive list              # snapshots, newest first (last 30 kept)
 termrevive restore --snapshot ~/.local/state/termrevive/snapshots/<file>.json
 ```
 
+`save` fails, and writes nothing, when no running terminal could be read. When
+only some could, the others keep their windows from the previous snapshot, and
+`save` says so.
+
 `restore` refuses to run when a terminal already has more than one pane open
 (it would duplicate them); `--force` overrides that, `--backend` restores one
 terminal only.
