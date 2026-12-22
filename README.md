@@ -86,9 +86,9 @@ only: command lines can carry secrets.
 
 Past 30 snapshots, the oldest are removed, except the one with the most panes
 from the last day when the latest has fewer: a terminal that stays half
-readable cannot push the last complete snapshot out. A `latest.json` that no
-longer parses is replaced by the next save, which compares with the newest
-snapshot that does.
+readable cannot push the last complete snapshot out. When `latest.json` is
+missing or no longer parses, `restore` and `show` use the newest snapshot that
+does and say so, and the next save replaces it.
 
 ### Automatic (optional)
 
@@ -98,6 +98,7 @@ termrevive install --shell         # the same, started by your shell instead: no
 termrevive install --auto-save     # save only (--interval to change the period)
 termrevive install --auto-restore  # restore only
 termrevive install --no-pressure   # save on the interval only
+termrevive install --backend kitty # one terminal only
 termrevive status                  # how it is installed, whether it runs, the last save
 termrevive uninstall               # removes either mode and stops the agent
 ```
@@ -141,6 +142,9 @@ shows a notification; everything goes to its log.
   a reboot, the restore runs when you open your first terminal, and closes
   that terminal's blank window like the default window of a terminal it
   launches. `install --shell` (re)starts the agent at once.
+- `uninstall` leaves the terminal settings a restore needs (`doctor --fix`, the
+  table at the top) as they are, and names them: without restores, remove them
+  to let a terminal reopen its own windows again.
 - One agent at a time, whichever way it started: it holds a lock
   (`~/.local/state/termrevive/agent.lock`) and another one exits silently.
   Installing one mode removes the other; running `install` again with nothing
@@ -249,7 +253,9 @@ title, same cwd). Anything it can't place is still saved, in an extra
 - Split geometry isn't exposed: panes of a tab come back as side-by-side splits
   (Ghostty, iTerm2) or in the tab's layout (kitty), in order.
 - Terminal.app's AppleScript shows each tab as a window and cannot open tabs, so
-  its tabs come back as separate windows.
+  its tabs come back as separate windows. It has no way to type a command
+  without running it either: zsh finds one in its line buffer, bash in its
+  history, other shells show it in a line that does nothing.
 - A program's in-memory state is not saved (unless the program itself resumes,
   like the coding agents above).
 - Codex, opencode and Kilo don't record which CLI process owns a session, so

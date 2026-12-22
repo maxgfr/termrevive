@@ -48,11 +48,11 @@ Both run the same agent and only one runs at a time (a lock in the state directo
 Every change below edits the user's login items or shell startup files: say what will change and ask before running it.
 
 - Switch or set up: `termrevive install` (LaunchAgent) or `termrevive install --shell` (shell hook). With restore on, it also applies `termrevive doctor --fix` (terminal settings); mention it.
-- Settings, for either mode: `--auto-save` (save only), `--auto-restore` (restore only), `--interval <seconds>` (30 at least, 600 by default), `--no-pressure` (save on the interval only). No flag means restore and save.
+- Settings, for either mode: `--auto-save` (save only), `--auto-restore` (restore only), `--interval <seconds>` (30 at least, 600 by default), `--no-pressure` (save on the interval only), `--backend <name>` (one terminal only). No flag means restore and save.
 - Running the same `install` again changes nothing when nothing changed (`already installed`). The shell hook's block is replaced in place, never duplicated, and the rest of the file is kept byte for byte.
 - After `brew upgrade` or `cargo install`: re-run the same `install` command. It re-registers the LaunchAgent, or restarts the shell-hook agent on the new binary.
 - `install --shell` restarts the agent right away; no new terminal is needed.
-- Remove: `termrevive uninstall` takes out both modes (plist and hook blocks) and stops the running agent.
+- Remove: `termrevive uninstall` takes out both modes (plist and hook blocks) and stops the running agent. It names the terminal settings it leaves (`left as it is: …`): relay them, since they keep a terminal from reopening its own windows. An error names a startup file whose block it could not take out; the agent is stopped all the same.
 - Do not edit the `# >>> termrevive >>>` block by hand, nor kill the agent: use `install` and `uninstall`.
 
 ## When something looks wrong

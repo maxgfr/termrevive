@@ -229,7 +229,9 @@ fn steps(window: &WindowPlan) -> Vec<Step> {
     let launch = |kind: &str, cwd: &str, rel: Option<usize>, split: bool| {
         let mut args = vec!["launch".to_string(), format!("--type={kind}")];
         if let Some(r) = rel {
-            args.push(format!("--match=id:${r}"));
+            // The tab holding that window. `launch` matches tabs: `id:` would
+            // be a tab's id first, and the two are counted apart.
+            args.push(format!("--match=window_id:${r}"));
         }
         if split {
             args.push("--location=vsplit".into());
@@ -278,6 +280,20 @@ fn steps(window: &WindowPlan) -> Vec<Step> {
         });
     }
     out
+}
+
+/// The start of an argument whose value is the id of a window an earlier
+/// step opened.
+const ID_ARGS: [&str; 2] = ["--match=id:$", "--match=window_id:$"];
+
+/// `arg` with `$N` replaced by the id step N returned; `None` when it is not
+/// one of [`ID_ARGS`].
+fn with_id(arg: &str, ids: &[String]) -> Option<String> {
+    let (prefix, n) = ID_ARGS
+        .iter()
+        .find_map(|p| Some((p.trim_end_matches('$'), arg.strip_prefix(p)?)))?;
+    let id = n.parse::<usize>().ok().and_then(|n| ids.get(n));
+    Some(format!("{prefix}{}", id.map(String::as_str).unwrap_or("")))
 }
 
 impl Kitty {
@@ -380,7 +396,7 @@ impl Backend for Kitty {
                     .args
                     .iter()
                     .map(|a| {
-                        if a.starts_with("--match=id:$") {
+                        if ID_ARGS.iter().any(|p| a.starts_with(p)) {
                             a.clone()
                         } else {
                             shell_quote(a)
@@ -402,13 +418,7 @@ impl Backend for Kitty {
             let args: Vec<String> = step
                 .args
                 .iter()
-                .map(|a| match a.strip_prefix("--match=id:$") {
-                    Some(n) => {
-                        let id = n.parse::<usize>().ok().and_then(|n| ids.get(n));
-                        format!("--match=id:{}", id.map(String::as_str).unwrap_or(""))
-                    }
-                    None => a.clone(),
-                })
+                .map(|a| with_id(a, &ids).unwrap_or_else(|| a.clone()))
                 .collect();
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
             let out = conn.remote(&refs, step.stdin.as_deref())?;
@@ -533,8 +543,8 @@ mod tests {
             vec![
                 "launch --type=os-window --cwd=/a",
                 "send-text --match=id:$0 --stdin",
-                "launch --type=window --match=id:$0 --location=vsplit --cwd=/b",
-                "launch --type=tab --match=id:$0 --cwd=/c",
+                "launch --type=window --match=window_id:$0 --location=vsplit --cwd=/b",
+                "launch --type=tab --match=window_id:$0 --cwd=/c",
                 "send-text --match=id:$3 --stdin",
                 "focus-window --match=id:$3",
             ]
@@ -575,5 +585,10 @@ mod tests {
             s.contains(r"printf '%s\r' 'it'\''s' | kitten @ send-text --match=id:$0 --stdin"),
             "{s}"
         );
+        assert_eq!(
+            with_id("--match=window_id:$1", &["7".into(), "9".into()]).as_deref(),
+            Some("--match=window_id:9")
+        );
+        assert_eq!(with_id("--cwd=/$0", &["7".into()]), None);
     }
 }

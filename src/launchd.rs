@@ -24,6 +24,8 @@ pub struct AgentConfig {
     pub save_every: Option<u64>,
     /// Also save when the Mac starts struggling (see `pressure`).
     pub on_pressure: bool,
+    /// The one terminal it acts on (`--backend`); `None`: every one.
+    pub backend: Option<String>,
 }
 
 pub fn plist_path(label: &str) -> Result<PathBuf> {
@@ -237,6 +239,9 @@ pub fn agent_args(config: &AgentConfig) -> Vec<String> {
     if config.on_pressure {
         args.push("--on-pressure".into());
     }
+    if let Some(backend) = &config.backend {
+        args.extend(["--backend".to_string(), backend.clone()]);
+    }
     args
 }
 
@@ -252,6 +257,7 @@ pub fn parse_agent_args(args: &[String]) -> Option<AgentConfig> {
             .and_then(|v| v.parse().ok()),
         // Absent from the plists of termrevive ≤ 1.4: saves on the interval only.
         on_pressure: rest.iter().any(|a| a == "--on-pressure"),
+        backend: crate::harness::flag_value(args, &["--backend"]),
     })
 }
 
@@ -379,21 +385,31 @@ mod tests {
                 restore: true,
                 save_every: Some(600),
                 on_pressure: true,
+                backend: None,
             },
             AgentConfig {
                 restore: true,
                 save_every: Some(120),
                 on_pressure: false,
+                backend: None,
             },
             AgentConfig {
                 restore: false,
                 save_every: Some(60),
                 on_pressure: true,
+                backend: None,
             },
             AgentConfig {
                 restore: true,
                 save_every: None,
                 on_pressure: false,
+                backend: None,
+            },
+            AgentConfig {
+                restore: true,
+                save_every: Some(600),
+                on_pressure: true,
+                backend: Some("kitty".into()),
             },
         ] {
             let mut args = vec!["/opt/homebrew/bin/termrevive".to_string()];
@@ -420,6 +436,7 @@ mod tests {
                 restore: true,
                 save_every: Some(120),
                 on_pressure: false,
+                backend: None,
             })
         );
     }

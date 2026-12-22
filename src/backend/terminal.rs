@@ -133,17 +133,27 @@ fn login_shell() -> String {
 
 /// The line that runs `l`'s command, or leaves it typed: Terminal.app can only
 /// send whole lines, so "type without running" goes through the shell's own
-/// line buffer (`print -z` in zsh) or history (`history -s` in bash).
+/// line buffer (`print -z` in zsh, `-r` keeping its backslashes) or history
+/// (`history -s` in bash). Other shells have neither: the command is only
+/// shown, each of its lines (an argument can hold several) as a comment, or,
+/// for csh, which has none at its prompt, as the argument of `:`.
 fn command_line(l: &Launch, shell: &str) -> Option<String> {
     let input = l.input.as_ref()?;
     if l.run {
         return Some(input.clone());
     }
     Some(match shell {
-        "zsh" => format!(" print -z -- {}", shell_quote(input)),
+        "zsh" => format!(" print -z -r -- {}", shell_quote(input)),
         "bash" => format!(" history -s -- {}", shell_quote(input)),
-        _ => format!(" # {input}"),
+        "tcsh" | "csh" => shown(input, |l| format!(" : {}", crate::shell::csh_quote(l))),
+        _ => shown(input, |l| format!(" # {l}")),
     })
+}
+
+/// Every line of `input`, a carriage return ending one too, through `inert`.
+fn shown(input: &str, inert: impl Fn(&str) -> String) -> String {
+    let lines: Vec<String> = input.split(['\n', '\r']).map(inert).collect();
+    lines.join("\n")
 }
 
 /// The single line typed into a new window: Terminal.app runs it as soon as the
@@ -276,7 +286,7 @@ mod tests {
         };
         assert_eq!(
             command_line(&l, "zsh").unwrap(),
-            " print -z -- 'make deploy'"
+            " print -z -r -- 'make deploy'"
         );
         assert_eq!(
             command_line(&l, "bash").unwrap(),
@@ -284,6 +294,78 @@ mod tests {
         );
         let run = Launch { run: true, ..l };
         assert_eq!(command_line(&run, "zsh").unwrap(), "make deploy");
+    }
+
+    /// What `shell`, fed `line` as if it were typed, leaves in its line
+    /// buffer (zsh) or its history (bash).
+    fn typed_back(shell: &str, line: &str) -> String {
+        let script = match shell {
+            "zsh" => format!("{line}; read -rz typed; print -rn -- \"$typed\""),
+            _ => format!("set -o history\n{line}\nfc -ln -1"),
+        };
+        let out = std::process::Command::new(format!("/bin/{shell}"))
+            .args(if shell == "zsh" {
+                ["-f", "-c"]
+            } else {
+                ["--norc", "-c"]
+            })
+            .arg(script)
+            .env_remove("HISTFILE")
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn a_command_typed_back_keeps_its_backslashes() {
+        let input = r#"rg '\bfoo\n' "a b" | awk '{print "\t"}'"#;
+        let l = Launch {
+            cwd: "/".into(),
+            input: Some(input.into()),
+            run: false,
+        };
+        for shell in ["zsh", "bash"] {
+            let line = command_line(&l, shell).unwrap();
+            assert_eq!(typed_back(shell, &line), input, "{shell}");
+        }
+    }
+
+    /// The shells without a line buffer to fill only show the command: no
+    /// line of it may run.
+    #[test]
+    fn a_command_of_several_lines_runs_in_no_shell() {
+        use std::io::Write;
+        for shell in ["sh", "dash", "ksh", "tcsh", "csh"] {
+            for input in ["sh -c 'one!\necho RAN\n'", "one; echo RAN", "a\recho RAN"] {
+                let l = Launch {
+                    cwd: "/".into(),
+                    input: Some(input.into()),
+                    run: false,
+                };
+                let mut child = std::process::Command::new(format!("/bin/{shell}"))
+                    .args(if shell.ends_with("csh") {
+                        ["-f"]
+                    } else {
+                        ["-s"]
+                    })
+                    .env_remove("ENV")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                // A terminal turns a carriage return into a line feed.
+                let typed = command_line(&l, shell).unwrap().replace('\r', "\n");
+                writeln!(child.stdin.take().unwrap(), "{typed}\necho end").unwrap();
+                let out = child.wait_with_output().unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout),
+                    "end\n",
+                    "{shell}: {typed:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
     }
 
     #[test]

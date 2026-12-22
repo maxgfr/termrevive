@@ -185,18 +185,26 @@ pub fn own_stamp() -> String {
         .unwrap_or_default()
 }
 
-/// Takes the shell hook out of every startup file; those it was in.
-fn remove_hooks() -> Result<Vec<PathBuf>> {
-    let Ok(dirs) = Dirs::from_env() else {
-        return Ok(Vec::new());
-    };
-    let mut removed = Vec::new();
-    for (_, path) in shell::candidates(&dirs) {
-        if shell::uninstall(&path, shell::own_file(&dirs, &path))? {
-            removed.push(path);
+/// Takes the shell hook out of every startup file: those it was in, and why
+/// it is still in the others (a file edited by hand, not writable…), which
+/// keeps it from no other file.
+fn remove_hooks() -> (Vec<PathBuf>, Vec<anyhow::Error>) {
+    match Dirs::from_env() {
+        Ok(dirs) => remove_hooks_in(&dirs),
+        Err(_) => (Vec::new(), Vec::new()),
+    }
+}
+
+fn remove_hooks_in(dirs: &Dirs) -> (Vec<PathBuf>, Vec<anyhow::Error>) {
+    let (mut removed, mut failed) = (Vec::new(), Vec::new());
+    for (_, path) in shell::candidates(dirs) {
+        match shell::uninstall(&path, shell::own_file(dirs, &path)) {
+            Ok(true) => removed.push(path),
+            Ok(false) => {}
+            Err(e) => failed.push(e),
         }
     }
-    Ok(removed)
+    (removed, failed)
 }
 
 /// What [`install_shell`] did.
@@ -235,11 +243,13 @@ pub fn install_shell(config: &AgentConfig, store: &Store) -> Result<ShellInstall
         .iter()
         .map(|(s, _)| shell::block(*s, &exe, config))
         .collect::<Result<Vec<_>>>()?;
-    let removed = launchd::uninstall()?;
     let mut changed = false;
     for ((_, path), block) in targets.iter().zip(&blocks) {
         changed |= shell::install(path, block)?;
     }
+    // Only once the hook is in place: a startup file it cannot go into must
+    // not leave the user with neither.
+    let removed = launchd::uninstall()?;
     let args = launchd::agent_args(config);
     let current = store.running_agent().is_some_and(|a| {
         a.stamp == launchd::binary_stamp(&real)
@@ -280,7 +290,10 @@ pub struct LaunchAgentInstalled {
 /// Installs the LaunchAgent, in place of the shell hook if that was set up:
 /// its agent is stopped first, else launchd's would find the lock taken.
 pub fn install_launch_agent(config: &AgentConfig, store: &Store) -> Result<LaunchAgentInstalled> {
-    let hooks = remove_hooks()?;
+    let (hooks, failed) = remove_hooks();
+    if let Some(e) = failed.into_iter().next() {
+        return Err(e);
+    }
     let stopped = if hooks.is_empty() { None } else { stop(store)? };
     let installed = launchd::install(config)?;
     if stopped.is_some() && installed.unchanged {
@@ -298,17 +311,21 @@ pub struct Removed {
     pub plists: Vec<PathBuf>,
     pub hooks: Vec<PathBuf>,
     pub stopped: Option<i32>,
+    /// Startup files the hook could not be taken out of, as errors.
+    pub failed: Vec<anyhow::Error>,
 }
 
-/// Removes both ways, and stops an agent still running.
+/// Removes both ways, and stops an agent still running, also when a startup
+/// file keeps its hook.
 pub fn uninstall(store: &Store) -> Result<Removed> {
     let plists = launchd::uninstall()?;
-    let hooks = remove_hooks()?;
+    let (hooks, failed) = remove_hooks();
     let stopped = stop(store)?;
     Ok(Removed {
         plists,
         hooks,
         stopped,
+        failed,
     })
 }
 
@@ -356,6 +373,48 @@ mod tests {
         assert!(store.running_agent().is_some(), "still held: still alive");
         drop(_lock);
         assert_eq!(stop(&store).unwrap(), None, "no agent at all");
+    }
+
+    /// A startup file whose block was damaged by hand keeps it; the others
+    /// lose theirs.
+    #[test]
+    fn one_damaged_startup_file_does_not_keep_the_other_hooks() {
+        let home = std::env::temp_dir().join(format!("termrevive-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let dirs = Dirs {
+            home: home.clone(),
+            zdotdir: None,
+            config: home.join(".config"),
+        };
+        let damaged = format!("a=1\n{}\nb=2\n", shell::BEGIN);
+        std::fs::write(home.join(".zshrc"), &damaged).unwrap();
+        let bashrc = home.join(".bashrc");
+        std::fs::write(&bashrc, "c=3\n").unwrap();
+        let config = AgentConfig {
+            restore: true,
+            save_every: Some(600),
+            on_pressure: true,
+            backend: Some("kitty".into()),
+        };
+        let block = shell::block(Shell::Bash, Path::new("/bin/termrevive"), &config).unwrap();
+        shell::install(&bashrc, &block).unwrap();
+        assert_eq!(
+            shell::installed(&dirs)[0].2.config,
+            config,
+            "the terminal it is for is read back"
+        );
+
+        let (removed, failed) = remove_hooks_in(&dirs);
+        assert_eq!(removed, std::slice::from_ref(&bashrc));
+        assert_eq!(std::fs::read_to_string(&bashrc).unwrap(), "c=3\n");
+        assert_eq!(failed.len(), 1);
+        assert!(format!("{:#}", failed[0]).contains(".zshrc"), "{failed:?}");
+        assert_eq!(
+            std::fs::read_to_string(home.join(".zshrc")).unwrap(),
+            damaged
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

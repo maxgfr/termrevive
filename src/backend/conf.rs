@@ -174,9 +174,12 @@ fn visit(
     if trail.reads >= 256 || (included && !trail.included.insert(identity(file, syntax))) {
         return later;
     }
-    let Ok(text) = fs::read_to_string(file) else {
+    // A stray byte that is not UTF-8 (a comment in Latin-1) does not stop the
+    // terminal from reading the rest.
+    let Ok(bytes) = fs::read(file) else {
         return later;
     };
+    let text = String::from_utf8_lossy(&bytes);
     trail.reads += 1;
     read_lines(&text, file, key, syntax, trail, out, &mut later);
     later
@@ -346,7 +349,17 @@ pub fn write_key(files: &[PathBuf], key: &str, value: &str, syntax: Syntax) -> R
         .or_else(|| files.iter().find(|f| f.exists()).cloned())
         .or_else(|| files.first().cloned())
         .context("no config file location")?;
-    let text = fs::read_to_string(&target).unwrap_or_default();
+    let text = match fs::read(&target) {
+        Ok(bytes) => String::from_utf8(bytes).with_context(|| {
+            format!(
+                "{} is not UTF-8: set `{}` in it by hand",
+                target.display(),
+                line(key, value, syntax)
+            )
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", target.display())),
+    };
     if let Some(dir) = target.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -685,6 +698,29 @@ mod tests {
                 .unwrap()
                 .starts_with("font-size = 13\n")
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_as_text_is_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("termrevive-latin1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let files = [dir.join("config")];
+        // A comment saved in Latin-1.
+        let mine = b"# caf\xe9\nfont-size = 13\nwindow-save-state = always\n";
+        fs::write(&files[0], mine).unwrap();
+        assert_eq!(
+            read_key(&files, KEY, Syntax::Equals).as_deref(),
+            Some("always"),
+            "the terminal reads it all the same"
+        );
+        let err = write_key(&files, KEY, "never", Syntax::Equals).unwrap_err();
+        assert!(
+            err.to_string().contains("window-save-state = never"),
+            "{err}"
+        );
+        assert_eq!(fs::read(&files[0]).unwrap(), mine);
         let _ = fs::remove_dir_all(&dir);
     }
 }

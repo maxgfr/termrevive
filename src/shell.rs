@@ -206,7 +206,7 @@ fn fish_quote(s: &str) -> String {
 /// `s` as one word for csh: single-quoted, as for sh, but csh substitutes
 /// history (`!`) even there, and in `.tcshrc` too: each `!` takes a
 /// backslash, which tcsh removes, even after another backslash.
-fn csh_quote(s: &str) -> String {
+pub fn csh_quote(s: &str) -> String {
     sh_quote(s).replace('!', r"\!")
 }
 
@@ -479,6 +479,7 @@ mod tests {
             restore,
             save_every,
             on_pressure,
+            backend: None,
         }
     }
 

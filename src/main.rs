@@ -184,7 +184,10 @@ fn run(cli: Cli) -> Result<()> {
             },
             &store,
         ),
-        Cmd::Show { snapshot } => show(&pick(&store, snapshot)?, &Config::load()?),
+        Cmd::Show { snapshot } => show(
+            &of_backend(pick(&store, snapshot)?, &cli.backend)?,
+            &Config::load()?,
+        ),
         Cmd::List => list(&store),
         Cmd::Install {
             auto_save,
@@ -199,6 +202,7 @@ fn run(cli: Cli) -> Result<()> {
                 restore: auto_restore || both,
                 save_every,
                 on_pressure: save_every.is_some() && !no_pressure,
+                backend: only(&cli.backend),
             };
             if shell {
                 // Before touching anything: an unsupported shell is refused.
@@ -227,8 +231,20 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(pid) = removed.stopped {
                 println!("stopped the agent (pid {pid})");
             }
-            if removed.plists.is_empty() && removed.hooks.is_empty() && removed.stopped.is_none() {
+            if removed.plists.is_empty()
+                && removed.hooks.is_empty()
+                && removed.stopped.is_none()
+                && removed.failed.is_empty()
+            {
                 println!("nothing installed");
+                return Ok(());
+            }
+            for s in kept_settings(&backends) {
+                println!("left as it is: {s}");
+            }
+            if !removed.failed.is_empty() {
+                let why: Vec<String> = removed.failed.iter().map(|e| format!("{e:#}")).collect();
+                bail!("the shell hook is still installed: {}", why.join("; "));
             }
             Ok(())
         }
@@ -240,15 +256,12 @@ fn run(cli: Cli) -> Result<()> {
             on_pressure,
         } => {
             if detach {
-                let mut args = Vec::new();
-                if cli.backend != "auto" {
-                    args.extend(["--backend".to_string(), cli.backend.clone()]);
-                }
-                args.extend(launchd::agent_args(&launchd::AgentConfig {
+                let args = launchd::agent_args(&launchd::AgentConfig {
                     restore,
                     save_every,
                     on_pressure,
-                }));
+                    backend: only(&cli.backend),
+                });
                 return background::detach(&store, &args);
             }
             agent(
@@ -273,6 +286,11 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// The one terminal `--backend` names, if it names one.
+fn only(selection: &str) -> Option<String> {
+    (selection != "auto").then(|| selection.to_string())
 }
 
 fn install_shell(config: &launchd::AgentConfig, store: &Store) -> Result<()> {
@@ -403,10 +421,12 @@ fn describe(c: &launchd::AgentConfig) -> String {
         (None, _) => {}
     }
     if parts.is_empty() {
-        "does nothing".into()
-    } else {
-        parts.join(", ")
+        return "does nothing".into();
     }
+    if let Some(b) = &c.backend {
+        parts.push(format!("{} only", display(b)));
+    }
+    parts.join(", ")
 }
 
 /// Skips and warnings. On the command line they go to stderr. The agent logs
@@ -783,14 +803,34 @@ fn default_snapshot(latest: &Snapshot, previous: Option<&Snapshot>, s: &Since) -
     }
 }
 
+/// The latest snapshot. When `latest.json` is missing or does not parse (a
+/// crash, a hand edit), the newest one of `snapshots/` that does stands in,
+/// and `say` tells.
+fn latest_or_newest(store: &Store, say: impl FnOnce(String)) -> Result<Snapshot> {
+    match store.latest_readable() {
+        Some(l) => {
+            if l.fallback {
+                say(format!(
+                    "note: {} is missing or cannot be read; using the newest snapshot that can, \
+                     from {}",
+                    store.latest_path().display(),
+                    l.snap.taken_at.format("%F %T")
+                ));
+            }
+            Ok(l.snap)
+        }
+        None => store
+            .latest()?
+            .context("no snapshot yet: run `termrevive save` first"),
+    }
+}
+
 /// The snapshot at `path`, or the default one (see [`Pick`]).
 fn pick(store: &Store, path: Option<PathBuf>) -> Result<Snapshot> {
     if let Some(p) = path {
         return store::read(&p);
     }
-    let latest = store
-        .latest()?
-        .context("no snapshot yet: run `termrevive save` first")?;
+    let latest = latest_or_newest(store, |m| eprintln!("{m}"))?;
     let previous = store.previous_boot().ok().flatten();
     let boot = procs::boot();
     let (restored, by_hand) = (store.restored_boot(), store.saved_by_hand());
@@ -900,9 +940,7 @@ fn restore(args: &RestoreArgs, store: &Store) -> Result<()> {
     let boot = procs::boot();
     let snap = if args.auto {
         // At login: the latest snapshot or nothing.
-        let snap = store
-            .latest()?
-            .context("no snapshot yet: run `termrevive save` first")?;
+        let snap = latest_or_newest(store, |m| log!("{m}"))?;
         let (restored, tried) = (store.restored_boot(), store.login_restore_tried());
         if let Some(why) = auto_restore_skip(&snap, &boot, (restored.as_ref(), tried.as_ref())) {
             log!("skip: {why}");
@@ -1096,6 +1134,16 @@ fn replay(
     Ok(())
 }
 
+/// `snap` with the windows of the terminal `selection` only (`auto`: all).
+fn of_backend(mut snap: Snapshot, selection: &str) -> Result<Snapshot> {
+    snap.windows
+        .retain(|w| selection == "auto" || w.backend == selection);
+    if snap.windows.is_empty() && selection != "auto" {
+        bail!("the snapshot has no window for `{selection}`");
+    }
+    Ok(snap)
+}
+
 fn show(snap: &Snapshot, cfg: &Config) -> Result<()> {
     println!("{} — {}", snap.taken_at.format("%F %T"), summary(snap));
     for (wi, w) in snap.windows.iter().enumerate() {
@@ -1179,6 +1227,23 @@ fn fix_settings(backends: &[Box<dyn Backend>]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The terminal settings restores need that are set, by `doctor --fix` or by
+/// the user: uninstalling cannot tell which, so it names them. Without
+/// restores, they keep a terminal from reopening its own windows.
+fn kept_settings(backends: &[Box<dyn Backend>]) -> Vec<String> {
+    backends
+        .iter()
+        .filter(|b| b.installed())
+        .flat_map(|b| {
+            let name = b.display_name();
+            b.settings()
+                .into_iter()
+                .filter(|s| s.ok)
+                .filter_map(move |s| Some(format!("{name} {} = {}", s.name, s.current?)))
+        })
+        .collect()
 }
 
 fn doctor(backends: &[Box<dyn Backend>], store: &Store) -> Result<()> {
@@ -1537,6 +1602,20 @@ mod tests {
         fn restore_script(&self, _: &WindowPlan, _: u64) -> String {
             String::new()
         }
+        fn settings(&self) -> Vec<backend::Setting> {
+            let setting = |name, current: Option<&str>, ok| backend::Setting {
+                name,
+                current: current.map(String::from),
+                wanted: "never",
+                ok,
+                why: "",
+            };
+            vec![
+                setting("save-state", Some("never"), true),
+                setting("unset", None, true),
+                setting("wrong", Some("always"), false),
+            ]
+        }
         fn restore_window(&self, w: &WindowPlan, _: u64) -> Result<()> {
             if self.name == "crash" {
                 panic!("the agent is killed half way through");
@@ -1777,12 +1856,56 @@ mod tests {
     }
 
     #[test]
+    fn show_is_limited_to_the_terminal_asked_for() {
+        let mut windows = win("a", "/");
+        windows.extend(win("b", "/"));
+        windows[1].backend = "kitty".into();
+        let snap = snap(&boot(1, "A"), windows);
+        let shown = |b: &str| of_backend(snap.clone(), b).map(|s| s.backends());
+        assert_eq!(shown("auto").unwrap(), ["ghostty", "kitty"]);
+        assert_eq!(shown("kitty").unwrap(), ["kitty"]);
+        assert!(shown("iterm2").is_err(), "as restore says");
+    }
+
+    #[test]
+    fn uninstalling_names_the_settings_left_behind() {
+        let calls = Calls::default();
+        let backends = [fake("ghostty", false, 0, false, &calls)];
+        assert_eq!(kept_settings(&backends), ["ghostty save-state = never"]);
+    }
+
+    #[test]
+    fn a_damaged_latest_snapshot_does_not_hide_the_others() {
+        let store = store::scratch("damaged-latest");
+        let said = std::cell::Cell::new(0);
+        let latest = || latest_or_newest(&store, |_| said.set(said.get() + 1));
+        let err = latest().unwrap_err().to_string();
+        assert!(err.contains("no snapshot yet"), "{err}");
+
+        store.write(&snap(&boot(1, "A"), win("a", "/a"))).unwrap();
+        assert_eq!(latest().unwrap().windows, win("a", "/a"));
+        assert_eq!(said.get(), 0);
+        // Emptied by a crash, then lost.
+        std::fs::write(store.latest_path(), "").unwrap();
+        assert_eq!(latest().unwrap().windows, win("a", "/a"));
+        std::fs::remove_file(store.latest_path()).unwrap();
+        assert_eq!(latest().unwrap().windows, win("a", "/a"));
+        assert_eq!(said.get(), 2, "the user is told");
+    }
+
+    #[test]
     fn the_installed_agent_is_described() {
         let c = |restore, save_every, on_pressure| launchd::AgentConfig {
             restore,
             save_every,
             on_pressure,
+            backend: None,
         };
+        let kitty = launchd::AgentConfig {
+            backend: Some("kitty".into()),
+            ..c(false, Some(60), false)
+        };
+        assert_eq!(describe(&kitty), "save every 60s, kitty only");
         assert_eq!(
             describe(&c(true, Some(600), true)),
             "restore at login, save every 600s and when the Mac struggles"
