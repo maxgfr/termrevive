@@ -30,5 +30,6 @@ set_version Cargo.lock 'name = "termrevive"'
 # The skill pins the release in exactly one line, `version=<semver>`, inside its download snippet.
 skill=skills/termrevive/SKILL.md
 [[ $(grep -c '^version=' "$skill") == 1 ]] || { echo "expected exactly one version= line in $skill" >&2; exit 1; }
-awk -v v="$version" '/^version=/ { $0 = "version=" v } { print }' "$skill" > "$skill.tmp" && mv "$skill.tmp" "$skill"
+awk -v v="$version" '/^version=/ { $0 = "version=" v } { print }' "$skill" > "$skill.tmp"
+mv "$skill.tmp" "$skill"
 echo "termrevive version set to $version"
