@@ -34,12 +34,12 @@ Every command takes `--backend ghostty|iterm2|kitty|terminal` to act on one term
 
 ## Save
 
-`termrevive save` writes a snapshot and prints what it holds (windows, tabs, panes, agent sessions per agent). Then `termrevive show` lists, pane by pane, what a restore would do: `run <command>` (typed and executed), `type <command>` (typed, not executed) or `shell`, and the directory. Check that the agent sessions the user cares about appear with `run <agent> … <session id>`; an agent shown as `type` had no session to find (started, nothing sent yet). `termrevive list` shows the kept snapshots, newest first.
+`termrevive save` writes a snapshot and prints what it holds (windows, tabs, panes, agent sessions per agent). Then `termrevive show` lists, pane by pane, what a restore would do: `run <command>` (typed and executed), `type <command>` (typed, not executed) or `shell`, and the directory. Check that the agent sessions the user cares about appear with `run <agent> … <session id>`; an agent shown as `type` had no session to find (started, nothing sent yet). `termrevive list` shows the kept snapshots, newest first, each with a short ID that `show` and `restore` take (`termrevive show 3fa9`); before 1.8 it printed file paths, for `--snapshot <file>`.
 
 ## Restore
 
-1. `termrevive show` (or `--snapshot <file>` from `list`) and tell the user what will open. After a reboot that was not restored yet (and for a day at most, until the user saves by hand), `show` and `restore` use the last snapshot from before the reboot (`previous-boot.json`) and print a note saying so; relay it.
-2. `termrevive restore`. It refuses when a terminal already has more than one pane open, because it would duplicate them; that includes the tab you are running in plus any other. Do not add `--force` on your own: tell the user, and let them close the extra tabs, confirm the duplication, or restore only the other terminals with `--backend`.
+1. `termrevive show` (or `termrevive show <ID>`, with an ID from `list`) and tell the user what will open. After a reboot that was not restored yet (and for a day at most, until the user saves by hand), `show` and `restore` use the last snapshot from before the reboot (`previous-boot.json`) and print a note saying so; relay it.
+2. `termrevive restore` (or `termrevive restore <ID>`). It refuses when a terminal already has more than one pane open, because it would duplicate them; that includes the tab you are running in plus any other. Do not add `--force` on your own: tell the user, and let them close the extra tabs, confirm the duplication, or restore only the other terminals with `--backend`.
 3. `termrevive restore --dry-run` prints what would run (AppleScript, or `kitten @` commands for kitty) without running it, when the user wants to check first.
 
 Panes open one after another (`delay_ms` in the config, 300 ms by default), so a large snapshot takes a while; Agent sessions resume in their saved directory or worktree, or in the pane's directory if it is gone. Split geometry is not restored: a tab's panes come back side by side, in order. Terminal.app tabs come back as separate windows.

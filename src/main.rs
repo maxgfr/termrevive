@@ -19,7 +19,7 @@ use clap::{Parser, Subcommand};
 use model::{Boot, Snapshot, Window};
 use rules::Config;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use store::Store;
 
@@ -51,9 +51,17 @@ enum Cmd {
     /// default, the latest snapshot; after a reboot that was not restored
     /// yet, the last one taken before it.
     Restore {
-        /// Snapshot file to use instead.
-        #[arg(long)]
+        /// Snapshot to use instead: its ID in `termrevive list`, `latest`,
+        /// `previous` (the last one before this boot), or a file.
         snapshot: Option<PathBuf>,
+        /// The same, as an option.
+        #[arg(
+            long = "snapshot",
+            value_name = "SNAPSHOT",
+            conflicts_with = "snapshot",
+            hide = true
+        )]
+        snapshot_option: Option<PathBuf>,
         /// Print what would run instead of running it.
         #[arg(long)]
         dry_run: bool,
@@ -67,11 +75,25 @@ enum Cmd {
     },
     /// Show what a snapshot contains and what restoring it would run.
     Show {
-        #[arg(long)]
+        /// Snapshot to show instead: its ID in `termrevive list`, `latest`,
+        /// `previous` (the last one before this boot), or a file.
         snapshot: Option<PathBuf>,
+        /// The same, as an option.
+        #[arg(
+            long = "snapshot",
+            value_name = "SNAPSHOT",
+            conflicts_with = "snapshot",
+            hide = true
+        )]
+        snapshot_option: Option<PathBuf>,
     },
-    /// List saved snapshots, newest first.
-    List,
+    /// List saved snapshots, newest first, each with the ID that `restore`
+    /// and `show` take.
+    List {
+        /// Print the file of each snapshot too.
+        #[arg(long)]
+        paths: bool,
+    },
     /// Install the agent: one process that restores, then saves every
     /// `--interval` seconds and whenever the Mac starts struggling (all of it
     /// when no flag is given). By default a LaunchAgent, started at login;
@@ -171,24 +193,34 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Save { auto } => save(&backends, auto, &store, &mut Notes::new(auto), None),
         Cmd::Restore {
             snapshot,
+            snapshot_option,
             dry_run,
             force,
             auto,
         } => restore(
             &RestoreArgs {
                 selection: &cli.backend,
-                path: snapshot,
+                snapshot: snapshot.or(snapshot_option),
                 dry_run,
                 force,
                 auto,
             },
             &store,
         ),
-        Cmd::Show { snapshot } => show(
-            &of_backend(pick(&store, snapshot)?, &cli.backend)?,
+        Cmd::Show {
+            snapshot,
+            snapshot_option,
+        } => show(
+            &of_backend(
+                pick(&store, snapshot.or(snapshot_option).as_deref())?,
+                &cli.backend,
+            )?,
             &Config::load()?,
         ),
-        Cmd::List => list(&store),
+        Cmd::List { paths } => {
+            print!("{}", list(&store, paths)?);
+            Ok(())
+        }
         Cmd::Install {
             auto_save,
             auto_restore,
@@ -537,7 +569,7 @@ fn agent(
     if restore_first {
         let args = RestoreArgs {
             selection,
-            path: None,
+            snapshot: None,
             dry_run: false,
             force: false,
             auto: true,
@@ -842,10 +874,16 @@ fn latest_or_newest(store: &Store, say: impl FnOnce(String)) -> Result<Snapshot>
     }
 }
 
-/// The snapshot at `path`, or the default one (see [`Pick`]).
-fn pick(store: &Store, path: Option<PathBuf>) -> Result<Snapshot> {
-    if let Some(p) = path {
-        return store::read(&p);
+/// The snapshot called `name` (see [`Store::find`]), or the default one (see
+/// [`Pick`]).
+fn pick(store: &Store, name: Option<&Path>) -> Result<Snapshot> {
+    match name {
+        // Not its file, which may be damaged.
+        Some(n) if n == Path::new("latest") => {
+            return latest_or_newest(store, |m| eprintln!("{m}"));
+        }
+        Some(n) => return store::read(&store.find(n)?),
+        None => {}
     }
     let latest = latest_or_newest(store, |m| eprintln!("{m}"))?;
     let previous = store.previous_boot().ok().flatten();
@@ -861,8 +899,8 @@ fn pick(store: &Store, path: Option<PathBuf>) -> Result<Snapshot> {
         Pick::Latest => Ok(latest),
         Pick::LatestPreviousKept => {
             eprintln!(
-                "note: the last snapshot from before this boot is still kept: `--snapshot {}`",
-                store.previous_boot_path().display()
+                "note: the last snapshot from before this boot is still kept: \
+                 `termrevive restore previous`"
             );
             Ok(latest)
         }
@@ -870,9 +908,8 @@ fn pick(store: &Store, path: Option<PathBuf>) -> Result<Snapshot> {
             let previous = previous.expect("checked by default_snapshot");
             eprintln!(
                 "note: this boot was not restored yet, so this is the last snapshot from before \
-                 it ({}); `--snapshot {}` uses the latest",
-                previous.taken_at.format("%F %T"),
-                store.latest_path().display()
+                 it ({}); `termrevive restore latest` uses the latest",
+                previous.taken_at.format("%F %T")
             );
             Ok(previous)
         }
@@ -946,7 +983,7 @@ fn open_panes(b: &dyn Backend, procs: &[procs::Proc]) -> Result<usize> {
 
 struct RestoreArgs<'a> {
     selection: &'a str,
-    path: Option<PathBuf>,
+    snapshot: Option<PathBuf>,
     dry_run: bool,
     force: bool,
     auto: bool,
@@ -965,7 +1002,7 @@ fn restore(args: &RestoreArgs, store: &Store) -> Result<()> {
         }
         snap
     } else {
-        pick(store, args.path.clone())?
+        pick(store, args.snapshot.as_deref())?
     };
     let selection = args.selection;
     let names: Vec<String> = snap
@@ -1280,24 +1317,35 @@ fn show(snap: &Snapshot, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-fn list(store: &Store) -> Result<()> {
-    let line = |p: &std::path::Path| match store::read(p) {
-        Ok(s) => println!("{}  {}", p.display(), summary(&s)),
-        Err(e) => println!("{}  (unreadable: {e})", p.display()),
+/// The saved snapshots, one per line: ID, when it was taken, what it holds.
+fn list(store: &Store, paths: bool) -> Result<String> {
+    let line = |id: &str, p: &Path| {
+        let what = match store::read(p) {
+            Ok(s) => format!("{}  {}", s.taken_at.format("%F %T"), summary(&s)),
+            Err(e) => format!("(unreadable: {e:#})"),
+        };
+        match paths {
+            true => format!("{id}  {what}  {}\n", p.display()),
+            false => format!("{id}  {what}\n"),
+        }
     };
-    let paths = store.list()?;
-    if paths.is_empty() {
-        println!("no snapshot yet");
+    let saved = store.list()?;
+    let mut out = String::new();
+    for (id, p) in store::ids(&saved).iter().zip(&saved) {
+        out += &line(id, p);
     }
-    for p in &paths {
-        line(p);
+    if saved.is_empty() {
+        out += "no snapshot yet\n";
     }
     let previous = store.previous_boot_path();
     if previous.exists() {
-        println!("\nlast snapshot of the previous boot:");
-        line(&previous);
+        out += "\nlast snapshot of the previous boot:\n";
+        out += &line("previous", &previous);
     }
-    Ok(())
+    if !saved.is_empty() || previous.exists() {
+        out += "\n`termrevive restore <ID>` restores one, `termrevive show <ID>` shows it\n";
+    }
+    Ok(out)
 }
 
 fn config(init: bool) -> Result<()> {
@@ -2068,6 +2116,62 @@ mod tests {
         std::fs::remove_file(store.latest_path()).unwrap();
         assert_eq!(latest().unwrap().windows, win("a", "/a"));
         assert_eq!(said.get(), 2, "the user is told");
+    }
+
+    #[test]
+    fn the_list_gives_ids_that_restore_and_show_take() {
+        let store = store::scratch("list-ids");
+        assert_eq!(list(&store, false).unwrap(), "no snapshot yet\n");
+
+        store.write(&snap(&boot(1, "A"), win("a", "/a"))).unwrap();
+        let file = store.write(&snap(&boot(2, "B"), win("b", "/b"))).unwrap();
+        let out = list(&store, false).unwrap();
+        assert!(!out.contains(".json"), "{out}");
+        let first = |l: &str| PathBuf::from(l.split_whitespace().next().unwrap());
+        let newest = first(out.lines().next().unwrap());
+        assert_eq!(pick(&store, Some(&newest)).unwrap().windows, win("b", "/b"));
+        let previous = first(out.lines().find(|l| l.starts_with("previous ")).unwrap());
+        assert_eq!(
+            pick(&store, Some(&previous)).unwrap().windows,
+            win("a", "/a")
+        );
+        assert!(list(&store, true).unwrap().contains(file.to_str().unwrap()));
+
+        // `latest` stands even when its file is damaged.
+        std::fs::write(store.latest_path(), "").unwrap();
+        let latest = pick(&store, Some(Path::new("latest"))).unwrap();
+        assert_eq!(latest.windows, win("b", "/b"));
+    }
+
+    #[test]
+    fn a_snapshot_is_named_as_an_argument_or_an_option() {
+        let named = |args: &[&str]| {
+            let args = ["termrevive"].iter().chain(args);
+            match Cli::try_parse_from(args).map(|c| c.cmd) {
+                Ok(
+                    Cmd::Restore {
+                        snapshot,
+                        snapshot_option,
+                        ..
+                    }
+                    | Cmd::Show {
+                        snapshot,
+                        snapshot_option,
+                    },
+                ) => snapshot.or(snapshot_option),
+                Ok(_) => panic!("another command"),
+                Err(_) => Some("refused".into()),
+            }
+        };
+        for cmd in ["restore", "show"] {
+            assert_eq!(named(&[cmd]), None);
+            assert_eq!(named(&[cmd, "3fa9"]), Some("3fa9".into()));
+            assert_eq!(named(&[cmd, "--snapshot", "3fa9"]), Some("3fa9".into()));
+            assert_eq!(
+                named(&[cmd, "3fa9", "--snapshot", "77aa"]),
+                Some("refused".into())
+            );
+        }
     }
 
     #[test]

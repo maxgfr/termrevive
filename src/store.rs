@@ -8,6 +8,7 @@ use crate::model::{Boot, Snapshot};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local};
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -98,6 +99,30 @@ fn reserve(dir: &Path, at: &DateTime<Local>) -> Result<PathBuf> {
             Err(e) => return Err(e).with_context(|| format!("writing {}", path.display())),
         }
     }
+}
+
+/// Fewest characters of an ID shown: enough for the few snapshots kept.
+const ID_LEN: usize = 4;
+
+/// The whole ID of a snapshot, a hash of its file name (FNV-1a): it never
+/// changes, whereas a position in the list would at each automatic save.
+fn id(path: &Path) -> String {
+    let name = path.file_stem().unwrap_or_default().as_encoded_bytes();
+    let hash = name.iter().fold(0x811c_9dc5_u32, |h, b| {
+        (h ^ u32::from(*b)).wrapping_mul(0x0100_0193)
+    });
+    format!("{hash:08x}")
+}
+
+/// The IDs of `paths`, cut to the shortest length that tells them apart.
+pub fn ids(paths: &[PathBuf]) -> Vec<String> {
+    let whole: Vec<String> = paths.iter().map(|p| id(p)).collect();
+    let distinct = |len: usize| {
+        let cut: HashSet<&str> = whole.iter().map(|i| &i[..len]).collect();
+        cut.len() == whole.len()
+    };
+    let len = (ID_LEN..8).find(|l| distinct(*l)).unwrap_or(8);
+    whole.iter().map(|i| i[..len].to_string()).collect()
 }
 
 /// What orders two snapshots written at the same instant: the time in their
@@ -374,6 +399,42 @@ impl Store {
         Ok(paths.into_iter().map(|(_, p)| p).collect())
     }
 
+    /// The file of the snapshot the user calls `name`: an ID of
+    /// [`Store::list`] or the start of one, `previous`, a file name of the
+    /// snapshots directory, or a path.
+    pub fn find(&self, name: &Path) -> Result<PathBuf> {
+        let text = name.to_string_lossy();
+        if text.contains('/') {
+            return Ok(name.to_path_buf());
+        }
+        if text == "previous" {
+            let path = self.previous_boot_path();
+            if !path.exists() {
+                bail!("no snapshot of the previous boot is kept");
+            }
+            return Ok(path);
+        }
+        let all = self.list()?;
+        let stem = text.strip_suffix(".json").unwrap_or(&text);
+        if let Some(p) = all
+            .iter()
+            .find(|p| p.file_stem().is_some_and(|s| s == stem))
+        {
+            return Ok(p.clone());
+        }
+        let wanted = text.to_ascii_lowercase();
+        let found: Vec<&PathBuf> = match wanted.len() {
+            ID_LEN.. => all.iter().filter(|p| id(p).starts_with(&wanted)).collect(),
+            _ => Vec::new(),
+        };
+        match found[..] {
+            [one] => Ok(one.clone()),
+            [] if name.exists() => Ok(name.to_path_buf()),
+            [] => bail!("no snapshot `{text}`: `termrevive list` shows the IDs"),
+            _ => bail!("several snapshots start with `{text}`: `termrevive list` shows longer IDs"),
+        }
+    }
+
     /// The boot for which a restore already ran.
     pub fn restored_boot(&self) -> Option<Boot> {
         let time = fs::read_to_string(self.dir.join("restored-boot"))
@@ -583,6 +644,85 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// Empty files called `names`, as snapshots of `store`.
+    fn files(store: &Store, names: &[&str]) {
+        fs::create_dir_all(store.snapshots_dir()).unwrap();
+        for n in names {
+            fs::write(store.snapshots_dir().join(format!("{n}.json")), "").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_snapshot_keeps_its_id_when_others_come_and_go() {
+        let store = scratch("ids");
+        files(&store, &["20261222-191111", "20261222-190411"]);
+        let ids = |store: &Store| {
+            let all = store.list().unwrap();
+            let ids = super::ids(&all);
+            all.into_iter().zip(ids).collect::<Vec<_>>()
+        };
+        let before = ids(&store);
+        assert_eq!(before.len(), 2);
+        for (path, id) in &before {
+            assert_eq!(id.len(), ID_LEN);
+            assert_eq!(store.find(Path::new(id)).unwrap(), *path);
+            assert_eq!(store.find(Path::new(&id.to_uppercase())).unwrap(), *path);
+        }
+        let (kept, removed) = (before[0].clone(), before[1].clone());
+        fs::remove_file(&removed.0).unwrap();
+        files(&store, &["20261222-200615", "20261222-200615-2"]);
+        assert!(ids(&store).contains(&kept));
+        let err = store.find(Path::new(&removed.1)).unwrap_err().to_string();
+        assert!(err.contains("termrevive list"), "{err}");
+    }
+
+    #[test]
+    fn ids_that_start_alike_are_shown_longer_and_never_guessed() {
+        // Two names whose hashes share their first characters.
+        let mut seen = std::collections::HashMap::new();
+        let (a, b) = (0..)
+            .find_map(|n| {
+                let name = format!("20261222-{n:06}");
+                let start = id(Path::new(&name))[..ID_LEN].to_string();
+                seen.insert(start, name.clone()).map(|other| (other, name))
+            })
+            .unwrap();
+        let store = scratch("ids-alike");
+        files(&store, &[&a, &b]);
+        let all = store.list().unwrap();
+        let ids = super::ids(&all);
+        assert!(ids[0].len() > ID_LEN && ids[0] != ids[1], "{ids:?}");
+        for (path, id) in all.iter().zip(&ids) {
+            assert_eq!(store.find(Path::new(id)).unwrap(), *path);
+        }
+        let err = store.find(Path::new(&ids[0][..ID_LEN])).unwrap_err();
+        assert!(err.to_string().contains("several"), "{err}");
+    }
+
+    #[test]
+    fn a_snapshot_is_found_by_name_path_or_previous() {
+        let store = scratch("find");
+        files(&store, &["20261222-191111"]);
+        let file = store.snapshots_dir().join("20261222-191111.json");
+        for name in ["20261222-191111", "20261222-191111.json"] {
+            assert_eq!(store.find(Path::new(name)).unwrap(), file);
+        }
+        assert_eq!(store.find(&file).unwrap(), file);
+        // A file of the current directory, as `--snapshot` always took.
+        let here = Path::new("Cargo.toml");
+        assert_eq!(store.find(here).unwrap(), here);
+        // Too short to mean one snapshot.
+        assert!(store.find(Path::new("")).is_err());
+        assert!(store.find(Path::new(&id(&file)[..3])).is_err());
+
+        assert!(store.find(Path::new("previous")).is_err());
+        fs::write(store.previous_boot_path(), "").unwrap();
+        assert_eq!(
+            store.find(Path::new("previous")).unwrap(),
+            store.previous_boot_path()
+        );
     }
 
     #[test]

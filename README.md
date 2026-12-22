@@ -67,9 +67,14 @@ termrevive save              # snapshot now
 termrevive show              # what restore would bring back (see below), pane by pane
 termrevive restore           # after a reboot, from a fresh terminal window
 termrevive restore --dry-run # print what would run instead
-termrevive list              # snapshots, newest first (last 30 kept)
-termrevive restore --snapshot ~/.local/state/termrevive/snapshots/<file>.json
+termrevive list              # snapshots, newest first (last 30 kept), with their IDs
+termrevive show 3fa9         # what the snapshot with that ID holds
+termrevive restore 3fa9      # restore that one
 ```
+
+An ID stays the same while other snapshots come and go. `latest`, `previous`
+(the last snapshot before this boot) and the path of a file work in its place;
+`list --paths` prints the files.
 
 `save` fails, and writes nothing, when no running terminal could be read. When
 only some could, the others keep their windows from the previous snapshot, and
@@ -83,7 +88,7 @@ The first save after a reboot keeps the last snapshot from before it as
 `previous-boot.json` (shown at the end of `list`). Until that boot is restored
 or you `termrevive save` by hand, and for a day at most, `restore` and `show`
 use it rather than the latest snapshot, which by then may only hold the fresh
-windows auto-saved since; they say so, and `--snapshot` picks any other (past
+windows auto-saved since; they say so, and an ID picks any other (past
 the day, they still point to it). A restore that fails, by hand or at login,
 leaves this as it was, so a retry by hand restores the same snapshot. Snapshots and the log are readable by their owner
 only: command lines can carry secrets.
