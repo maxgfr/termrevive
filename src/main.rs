@@ -740,6 +740,11 @@ fn save(
         return Ok(());
     }
     let cap = capture::capture(backends, &procs::boot())?;
+    // One that started while the windows were read: half of them may be open.
+    if auto && store.restoring() {
+        notes.note("skip: a restore is running".into());
+        return Ok(());
+    }
     for (_, e) in &cap.errors {
         notes.note(format!("warning: {e}"));
     }
@@ -1703,6 +1708,8 @@ mod tests {
         host: i32,
         /// Whether it reports the tty of a pane.
         tells_tty: bool,
+        /// What happens while its windows are read.
+        meanwhile: Option<Box<dyn Fn()>>,
         calls: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     }
 
@@ -1729,6 +1736,9 @@ mod tests {
         fn read_layout(&self, _: &[procs::Proc]) -> Result<backend::RawLayout> {
             if self.name == "unreadable" {
                 bail!("did not answer");
+            }
+            if let Some(f) = &self.meanwhile {
+                f();
             }
             // One pane per window; the shells of `SHELLS` in turn.
             let window = |i: usize| backend::RawWindow {
@@ -1813,6 +1823,7 @@ mod tests {
             fails,
             host: 1,
             tells_tty: true,
+            meanwhile: None,
             calls: calls.clone(),
         })
     }
@@ -1898,6 +1909,7 @@ mod tests {
             fails: false,
             host: i32::MAX,
             tells_tty: false,
+            meanwhile: None,
             calls: calls.clone(),
         };
         let [unreadable] = unreadable;
@@ -1905,6 +1917,30 @@ mod tests {
         let latest = store.latest().unwrap().unwrap();
         assert_eq!(latest.backends(), ["ok", "unreadable"]);
         assert!(store.saved_by_hand().is_some());
+    }
+
+    #[test]
+    fn an_automatic_save_gives_way_to_a_restore_that_starts_meanwhile() {
+        let store = std::rc::Rc::new(store::scratch("save-meanwhile"));
+        let lock = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let (held, by) = (lock.clone(), store.clone());
+        let slow = Fake {
+            name: "ok",
+            running: true,
+            open: 1,
+            fails: false,
+            host: i32::MAX,
+            tells_tty: false,
+            meanwhile: Some(Box::new(move || {
+                held.borrow_mut().get_or_insert_with(|| by.lock().unwrap());
+            })),
+            calls: Calls::default(),
+        };
+        let backends: [Box<dyn Backend>; 1] = [Box::new(slow)];
+        let save = || save(&backends, true, &store, &mut Notes::new(true), None);
+        save().unwrap();
+        assert!(lock.borrow().is_some());
+        assert_eq!(store.list().unwrap().len(), 0, "half of the windows");
     }
 
     #[test]
@@ -2270,6 +2306,7 @@ mod tests {
                 fails: false,
                 host: 7,
                 tells_tty,
+                meanwhile: None,
                 calls: calls.clone(),
             });
             let groups: Vec<(Box<dyn Backend>, _)> = vec![(cold, one_window())];
@@ -2393,6 +2430,7 @@ mod tests {
             fails: false,
             host: emulator.id() as i32,
             tells_tty: true,
+            meanwhile: None,
             calls: calls.clone(),
         });
         let groups: Vec<(Box<dyn Backend>, _)> = vec![(warm, one_window())];
@@ -2428,6 +2466,7 @@ mod tests {
             fails: false,
             host: std::process::id() as i32,
             tells_tty: true,
+            meanwhile: None,
             calls: calls_by_hand.clone(),
         });
         let groups: Vec<(Box<dyn Backend>, _)> = vec![(by_hand, one_window())];
