@@ -1342,7 +1342,7 @@ fn list(store: &Store, paths: bool) -> Result<String> {
     if saved.is_empty() {
         out += "no snapshot yet\n";
     }
-    let previous = store.previous_boot_path();
+    let previous = store.previous_path(&procs::boot());
     if previous.exists() {
         out += "\nlast snapshot of the previous boot:\n";
         out += &line("previous", &previous);
@@ -2160,7 +2160,8 @@ mod tests {
         assert_eq!(list(&store, false).unwrap(), "no snapshot yet\n");
 
         store.write(&snap(&boot(1, "A"), win("a", "/a"))).unwrap();
-        let file = store.write(&snap(&boot(2, "B"), win("b", "/b"))).unwrap();
+        let now = procs::boot();
+        let file = store.write(&snap(&now, win("b", "/b"))).unwrap();
         let out = list(&store, false).unwrap();
         assert!(!out.contains(".json"), "{out}");
         let first = |l: &str| PathBuf::from(l.split_whitespace().next().unwrap());
@@ -2177,6 +2178,24 @@ mod tests {
         std::fs::write(store.latest_path(), "").unwrap();
         let latest = pick(&store, Some(Path::new("latest"))).unwrap();
         assert_eq!(latest.windows, win("b", "/b"));
+    }
+
+    #[test]
+    fn until_a_boot_saves_the_latest_snapshot_is_the_previous_one() {
+        let store = store::scratch("previous-unsaved");
+        store.write(&snap(&boot(1, "A"), win("a", "/a"))).unwrap();
+        let last = snap(&boot(2, "B"), win("b", "/b"));
+        store.write(&last).unwrap();
+        let previous = || pick(&store, Some(Path::new("previous"))).unwrap().windows;
+        assert_eq!(previous(), win("b", "/b"));
+        let out = list(&store, true).unwrap();
+        let line = out.lines().find(|l| l.starts_with("previous ")).unwrap();
+        assert!(line.ends_with("latest.json"), "{out}");
+
+        // The first save of this boot keeps it as `previous`.
+        let now = procs::boot();
+        store.write(&snap(&now, win("c", "/c"))).unwrap();
+        assert_eq!(previous(), win("b", "/b"));
     }
 
     #[test]

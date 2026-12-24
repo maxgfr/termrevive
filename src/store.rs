@@ -172,6 +172,7 @@ pub fn make_private(path: &Path) {
 pub struct Readable {
     pub snap: Snapshot,
     bytes: Vec<u8>,
+    path: PathBuf,
     /// Read from `snapshots/`, as `latest.json` is missing or does not parse.
     pub fallback: bool,
 }
@@ -258,22 +259,33 @@ impl Store {
             let snap = serde_json::from_slice::<Snapshot>(&bytes).ok()?.normalize();
             Some((bytes, snap))
         };
-        if let Some((bytes, snap)) = fs::read(self.latest_path()).ok().and_then(parse) {
+        let path = self.latest_path();
+        if let Some((bytes, snap)) = fs::read(&path).ok().and_then(parse) {
             return Some(Readable {
                 snap,
                 bytes,
+                path,
                 fallback: false,
             });
         }
-        self.list()
-            .ok()?
-            .into_iter()
-            .find_map(|p| fs::read(p).ok().and_then(parse))
-            .map(|(bytes, snap)| Readable {
+        self.list().ok()?.into_iter().find_map(|path| {
+            let (bytes, snap) = fs::read(&path).ok().and_then(parse)?;
+            Some(Readable {
                 snap,
                 bytes,
+                path,
                 fallback: true,
             })
+        })
+    }
+
+    /// The file of the last snapshot taken before `boot`: `previous-boot.json`,
+    /// or, as long as `boot` has saved nothing, the latest one.
+    pub fn previous_path(&self, boot: &Boot) -> PathBuf {
+        match self.latest_readable() {
+            Some(l) if !l.snap.boot().same(boot) => l.path,
+            _ => self.previous_boot_path(),
+        }
     }
 
     /// The last snapshot of the boot before the one that saved last.
@@ -408,7 +420,7 @@ impl Store {
             return Ok(name.to_path_buf());
         }
         if text == "previous" {
-            let path = self.previous_boot_path();
+            let path = self.previous_path(&crate::procs::boot());
             if !path.exists() {
                 bail!("no snapshot of the previous boot is kept");
             }
