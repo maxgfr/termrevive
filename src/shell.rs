@@ -294,6 +294,8 @@ fn span(text: &str) -> Result<Option<Range<usize>>> {
         let l = line.trim_end();
         match start {
             None if l == BEGIN => start = Some(at),
+            // The first one lost its end: the lines since are the user's.
+            Some(_) if l == BEGIN => break,
             Some(s) if l == END => return Ok(Some(s..at + line.len())),
             _ => {}
         }
@@ -751,6 +753,10 @@ mod tests {
 
         // A begin line without its end: refused, nothing guessed.
         assert!(with_block(&format!("{BEGIN}\nfoo\n"), &new).is_err());
+        // Also when a whole block follows: the lines between are the user's.
+        let cut = format!("{BEGIN}\nalias x=y\n{old}");
+        assert!(with_block(&cut, &new).is_err());
+        assert!(without_block(&cut).is_err());
     }
 
     #[test]
